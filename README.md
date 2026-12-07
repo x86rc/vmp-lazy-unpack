@@ -6,7 +6,7 @@ The project started as a script used to unpack VMProtect 3 in our devirtualizati
 
 ## How
 
-The project uses Unicorn to emulate syscalls used by VMProtect's unpacker and import resolver.
+The project uses [x86rc-emu](https://github.com/x86rc/x86rc-emu), our purpose built blazing fast x86 emulator, to emulate VMProtect's unpacker and import resolver.
 
 - The project ships with a catalog of Windows dll exports pinned to a specific Windows build.
 - The binary is mapped with a simulated Windows process.
@@ -15,39 +15,52 @@ The project uses Unicorn to emulate syscalls used by VMProtect's unpacker and im
 - The IAT is rebuilt from collected meta, recognized import stubs are patched, exception tables are fixed.
 - The unpacked, emulated process is then dumped from memory to disk.
 
-## Installation
+## Building
+
+To build install the rust toolchain then run:
 
 ```powershell
-py -m pip install -e .
+.\build.ps1
 ```
 
-For decent speeds its recommended to install Microsoft C++ Build Tools so the C helper is used. If not installed the unpacking falls back to purely python based hooks (slower).
+Optionally put vmp-unpack on your path globally:
+
+```powershell
+cargo install --path .
+```
 
 ## Usage
 
 For normal unpacking + import fixups run:
 
 ```powershell
-py -m unpack "C:\path\file.exe"
+vmp-unpack "C:\path\file.exe"
 ```
 
 For 32bit use:
 
 ```powershell
-py -m unpack "C:\path\file.exe" --32bit
+vmp-unpack "C:\path\file.exe" --32bit
 ```
 
 To fix imports on an already unpacked bin:
 
 ```powershell
-py -m unpack "C:\path\file.bin" --imports_only
+vmp-unpack "C:\path\file.bin" --imports_only
 ```
 
-## Limitations
+To choose output name/path:
 
-- Only supports Windows x86. Tested against VMProtect 3.4, 3.9, 3.10, and 3.11.
+```powershell
+vmp-unpack "C:\path\input.exe" "C:\path\output.bin"
+```
+
+## Notes
+
+- Only supports Windows x86 (64-bit, 32-bit). Tested against VMProtect 3.4, 3.9, 3.10, 3.11 and 3.12.
 - This will not devirtualize code.
 - This will not resolve external calls inside virtualized functions automatically. These recovered imports are included in IAT for later lifting.
+- The original slower python version can be found on `python-legacy` branch.
 
 ---
 

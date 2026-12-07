@@ -1,14 +1,7 @@
-__pycache__/
-*.pyc
-*.pyd
-*.so
-*.egg-info/
-.venv/
 build/
-dist/
+/artifacts/
 scratch/
 output/
-tests/
 *.bin
 *.exe
 *.sys
@@ -21,3 +14,4 @@ tests/
 *.til
 !/catalog/
 !/catalog/**
+/.idea
