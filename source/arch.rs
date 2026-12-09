@@ -42,25 +42,6 @@ pub static GPR64: [Register; 16] = [
     Register::R15,
 ];
 
-pub static GPR32: [Register; 16] = [
-    Register::Eax,
-    Register::Ecx,
-    Register::Edx,
-    Register::Ebx,
-    Register::Esp,
-    Register::Ebp,
-    Register::Esi,
-    Register::Edi,
-    Register::R8d,
-    Register::R9d,
-    Register::R10d,
-    Register::R11d,
-    Register::R12d,
-    Register::R13d,
-    Register::R14d,
-    Register::R15d,
-];
-
 pub struct Arch {
     pub bits: u32,
     pub machine: u16,

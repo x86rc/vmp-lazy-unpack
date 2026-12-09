@@ -1,9 +1,4 @@
-use std::sync::LazyLock;
-
-use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-    Register,
-};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
 
 use crate::error::{error, Result};
 
@@ -12,12 +7,6 @@ pub const TRAP_FLAG: u64 = 0x100;
 pub const REP_MOVSB: [u8; 2] = [0xF3, 0xA4];
 pub const WOW64_CODE_SELECTOR: u64 = 0x33;
 pub const DIRECTION_FLAG: u64 = 0x400;
-
-static REGISTER_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    Register::values()
-        .map(|register| format!("{:?}", register).to_lowercase())
-        .collect()
-});
 
 pub struct SkipData<'a> {
     decoder: Decoder<'a>,
@@ -93,12 +82,6 @@ pub struct Branch {
     pub kind: BranchKind,
 }
 
-impl Branch {
-    pub fn is_short(&self) -> bool {
-        return self.length == 2;
-    }
-}
-
 pub fn branch_at(data: &[u8], base: u64, offset: usize) -> Option<Branch> {
     let (kind, opcode_length, displacement_length) = match data.get(offset..)? {
         [0xE8, ..] => (BranchKind::Call, 1, 4),
@@ -126,10 +109,6 @@ pub fn branch_at(data: &[u8], base: u64, offset: usize) -> Option<Branch> {
     });
 }
 
-pub fn branches(data: &[u8], base: u64) -> impl Iterator<Item = Branch> + '_ {
-    return (0..data.len()).filter_map(move |offset| branch_at(data, base, offset));
-}
-
 pub fn is_far_branch(instruction: &Instruction) -> bool {
     return matches!(
         instruction.code(),
@@ -142,10 +121,6 @@ pub fn is_far_branch(instruction: &Instruction) -> bool {
             | Code::Jmp_m1616
             | Code::Jmp_m1664
     );
-}
-
-pub fn register_name(register: Register) -> &'static str {
-    return REGISTER_NAMES[register as usize].as_str();
 }
 
 pub fn signed(value: u64, bits: u32) -> i64 {
@@ -179,24 +154,4 @@ pub fn operand_size(instruction: &Instruction, index: u32) -> usize {
         OpKind::Memory => instruction.memory_size().size(),
         other => immediate_size(other).unwrap_or(0),
     };
-}
-
-pub fn written_registers<'a>(
-    factory: &'a mut InstructionInfoFactory,
-    instruction: &Instruction,
-) -> impl Iterator<Item = Register> + 'a {
-    return factory
-        .info(instruction)
-        .used_registers()
-        .iter()
-        .filter(|used| {
-            matches!(
-                used.access(),
-                OpAccess::Write
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadWrite
-                    | OpAccess::ReadCondWrite
-            )
-        })
-        .map(|used| used.register());
 }

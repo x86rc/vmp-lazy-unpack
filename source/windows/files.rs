@@ -122,10 +122,6 @@ impl FileModel {
         return self.add_section(name, data, true).map(Some);
     }
 
-    pub fn views(&self) -> &[View] {
-        return &self.views;
-    }
-
     pub fn view_at(&self, base: u64) -> Option<&View> {
         return self.views.iter().find(|view| view.base == base);
     }

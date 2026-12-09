@@ -1,23 +1,18 @@
 use std::collections::HashSet;
 
-use object::pe::{
-    IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_SECURITY, IMAGE_SCN_MEM_EXECUTE,
-    IMAGE_SCN_MEM_WRITE,
-};
+use object::pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
 use object::LittleEndian as LE;
 
 use crate::binary::{clamped_slice, read_u32, write_u32};
 use crate::error::{error, Result};
-use crate::pe::{headers_mut, word, DataDirectory, Pe, Section};
+use crate::pe::{headers_mut, word, DataDirectory, Pe};
 
 const RECORD_SIZE: usize = 12;
-const WRITE_OR_EXECUTE: u32 = IMAGE_SCN_MEM_WRITE.0 | IMAGE_SCN_MEM_EXECUTE.0;
 
 type RuntimeFunction = (u32, u32, u32);
 
 struct Validator<'a> {
     pe: &'a Pe,
-    protected: Vec<(u64, u64)>,
     visited: HashSet<u64>,
 }
 
@@ -25,7 +20,6 @@ struct Plan {
     ordered: Vec<RuntimeFunction>,
     dropped: usize,
     table_offset: usize,
-    pdata: Option<(usize, u32)>,
 }
 
 fn store_u32(data: &mut [u8], offset: usize, value: u64) -> Result<bool> {
@@ -38,7 +32,6 @@ impl<'a> Validator<'a> {
     fn read(&mut self, rva: u64, size: u64) -> Result<&'a [u8]> {
         let pe: &'a Pe = self.pe;
         let offset = pe.file_offset(rva, size)?;
-        self.protected.push((rva, rva + size));
         return Ok(clamped_slice(&pe.data, offset as u64, size));
     }
 
@@ -134,71 +127,16 @@ impl<'a> Validator<'a> {
                 if !self.code_range_valid(handler, handler + 1) {
                     return None;
                 }
-                let section = self.pe.section_by_rva(tail)?;
-                self.protected.push((tail, section.end_rva()));
             }
             break;
         }
         return Some(path);
-    }
-
-    fn pdata_offset(
-        &self,
-        section: &Section,
-        ordered: &[RuntimeFunction],
-    ) -> Result<Option<usize>> {
-        let start = u64::from(section.virtual_address);
-        let size = section.virtual_size as usize;
-        let end = start + u64::from(section.virtual_size);
-        let native_count = ordered
-            .iter()
-            .filter(|entry| u64::from(entry.1) <= start)
-            .count();
-        let overlaps_directory = |(index, directory): (usize, &DataDirectory)| {
-            index != IMAGE_DIRECTORY_ENTRY_SECURITY
-                && directory.size != 0
-                && u64::from(directory.virtual_address) < end
-                && start < u64::from(directory.virtual_address) + u64::from(directory.size)
-        };
-        if size == 0
-            || !size.is_multiple_of(RECORD_SIZE)
-            || native_count * RECORD_SIZE != size
-            || section.characteristics & WRITE_OR_EXECUTE != 0
-            || section.virtual_size > section.size_of_raw_data
-            || self
-                .protected
-                .iter()
-                .any(|(left, right)| start < *right && *left < end)
-            || self
-                .pe
-                .directories
-                .iter()
-                .enumerate()
-                .any(overlaps_directory)
-        {
-            return Ok(None);
-        }
-        let offset = self
-            .pe
-            .file_offset(start, u64::from(section.virtual_size))?;
-        let old = clamped_slice(&self.pe.data, offset as u64, size as u64);
-        let plausible = (0..size)
-            .step_by(RECORD_SIZE)
-            .any(|index| self.row(old, index).is_some());
-        if plausible {
-            return Ok(None);
-        }
-        if old.len() != size {
-            return Err(error("pdata section exceeds file"));
-        }
-        return Ok(Some(offset));
     }
 }
 
 fn analyze(pe: &Pe, directory: &DataDirectory) -> Result<Plan> {
     let mut validator = Validator {
         pe,
-        protected: Vec::new(),
         visited: HashSet::new(),
     };
     let table_rva = u64::from(directory.virtual_address);
@@ -223,21 +161,10 @@ fn analyze(pe: &Pe, directory: &DataDirectory) -> Result<Plan> {
     }
 
     let table_offset = pe.file_offset(table_rva, u64::from(directory.size))?;
-    let mut pdata = None;
-    let mut candidates = pe
-        .sections
-        .iter()
-        .filter(|section| section.name_trimmed() == b".pdata");
-    if let (Some(section), None) = (candidates.next(), candidates.next()) {
-        if let Some(offset) = validator.pdata_offset(section, &ordered)? {
-            pdata = Some((offset, section.virtual_address));
-        }
-    }
     return Ok(Plan {
         ordered,
         dropped,
         table_offset,
-        pdata,
     });
 }
 
@@ -264,17 +191,6 @@ pub fn repair_exception_tables(pe: &mut Pe) -> Result<usize> {
         .enumerate()
     {
         changed |= store_u32(pe.data_mut(), plan.table_offset + slot * 4, u64::from(value))?;
-    }
-    if let Some((offset, start)) = plan.pdata {
-        for (slot, value) in plan
-            .ordered
-            .iter()
-            .filter(|entry| entry.1 <= start)
-            .flat_map(|entry| [entry.0, entry.1, entry.2])
-            .enumerate()
-        {
-            changed |= store_u32(pe.data_mut(), offset + slot * 4, u64::from(value))?;
-        }
     }
     let mut headers = headers_mut(pe.data_mut())?;
     let entry = &mut headers.directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION];

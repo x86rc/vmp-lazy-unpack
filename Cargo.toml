@@ -14,7 +14,6 @@ path = "source/main.rs"
 
 [dependencies]
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
-lzma-rs = "0.3"
 object = { version = "0.40.0", default-features = false, features = ["std", "read_core", "pe"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

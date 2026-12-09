@@ -10,22 +10,23 @@ use crate::tracer::{
 };
 use crate::x86::TRAP_FLAG;
 
-fn run_cpuid(uc: &Engine, leaf: u64, subleaf: u64) -> [u64; 4] {
-    let [eax, ebx, ecx, edx] = uc.cpuid(leaf as u32, subleaf as u32);
-    [eax, ebx, ecx & !(1 << 31), edx].map(u64::from)
+fn handle_cpuid(uc: &Engine, leaf: u32, subleaf: u32) -> Option<[u32; 4]> {
+    if leaf == 1 {
+        let [eax, ebx, ecx, edx] = uc.cpuid(leaf, subleaf);
+        return Some([eax, ebx, ecx & !(1 << 31), edx]);
+    }
+    (0x4000_0000..0x5000_0000).contains(&leaf).then_some([0; 4])
+}
+
+pub fn guest_cpuid(uc: &Engine, leaf: u32, subleaf: u32) -> [u32; 4] {
+    handle_cpuid(uc, leaf, subleaf).unwrap_or_else(|| uc.cpuid(leaf, subleaf))
 }
 
 pub fn on_cpuid(uc: &mut Engine) -> bool {
     let arch = uc.data().arch;
     let leaf = read_register(uc, arch.ax);
     let subleaf = read_register(uc, arch.cx);
-    let values = if leaf == 1 {
-        Some(run_cpuid(uc, leaf, subleaf))
-    } else if (0x4000_0000..0x5000_0000).contains(&leaf) {
-        Some([0; 4])
-    } else {
-        None
-    };
+    let values = handle_cpuid(uc, leaf as u32, subleaf as u32).map(|values| values.map(u64::from));
     let mut event = to_object(
         json!({ "leaf": hex(leaf), "subleaf": hex(subleaf), "action": if values.is_some() { "emulated" } else { "native" } }),
     );

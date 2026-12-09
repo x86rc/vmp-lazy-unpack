@@ -2,16 +2,18 @@ use x86rc_emu::{HookId, InstructionHook, MemoryHook, Register};
 
 use crate::arch::BIT64;
 use crate::error::Result;
-use crate::tracer::blocks::{is_interesting, on_block, on_crc_probe};
+use crate::tracer::blocks::{is_interesting, on_block};
 use crate::tracer::writes::on_write;
 use crate::tracer::{bit32, bit64, traps, Engine, Platform};
+
+const POINTER_WRITE: usize = 4;
 
 pub fn install_common(uc: &mut Engine, handles: &mut Vec<HookId>) {
     let tracer = uc.data();
     let (image_start, image_end) = tracer.image_range();
     let bit32 = matches!(tracer.platform, Platform::Bit32(_));
     handles.push(uc.add_mem_hook(
-        MemoryHook::Write,
+        MemoryHook::WriteMin(POINTER_WRITE),
         image_start,
         image_end - 1,
         |uc: &mut Engine, _, address, size, value| {
@@ -19,14 +21,6 @@ pub fn install_common(uc: &mut Engine, handles: &mut Vec<HookId>) {
             Ok(true)
         },
     ));
-    for head in uc.data().discovery.crc_probe_heads.clone() {
-        handles.push(
-            uc.add_block_hook(head, head, |uc: &mut Engine, address, _| {
-                on_crc_probe(uc, address);
-                Ok(())
-            }),
-        );
-    }
     if uc.data().trace.diagnostics.is_some() {
         let peb = uc.data().arch.peb_base;
         handles.push(uc.add_mem_hook(

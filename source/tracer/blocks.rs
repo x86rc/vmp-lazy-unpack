@@ -1,15 +1,12 @@
 use serde_json::json;
 use x86rc_emu::Register;
 
-use crate::accelerate::crc::visit_crc_probe;
-use crate::accelerate::crc_legacy::{accelerate_crc, CrcAcceleration};
 use crate::api::{emulate_import, import_stack_bytes, ApiResult, Call, Handler};
 use crate::arch::Arch;
 use crate::error::Result;
 use crate::guest::read_ptr;
 use crate::imports::ImportTarget;
 use crate::report::{hex, to_object, EventKind};
-use crate::tracer::writes::record_image_write;
 use crate::tracer::{add_event, bit32, bit64, fail, merge, read_register, stop, Engine, Platform};
 use crate::windows::PAGE_SIZE;
 use crate::x86::{DIRECTION_FLAG, REP_MOVSB, TRAP_FLAG, WOW64_CODE_SELECTOR};
@@ -21,8 +18,6 @@ pub fn is_interesting(uc: &Engine, address: u64) -> bool {
     let discovery = &tracer.discovery;
     return !tracer.in_module(address)
         || address == discovery.entry_address
-        || discovery.crc_loops.contains(address)
-        || discovery.is_decoder(address)
         || tracer.imports.targets.contains_key(&address)
         || discovery.packed_range(address).is_some()
         || (discovery.stack_copy_candidates.contains(&address) && is_stack_copy(uc, address));
@@ -68,7 +63,7 @@ pub fn on_block(uc: &mut Engine, address: u64) {
     if tracer.unpack.ordinary_blocks.contains(&address) || check_restored_entry(uc, address) {
         return;
     }
-    if accelerate(uc, address) {
+    if uc.data().discovery.stack_copy_candidates.contains(&address) && try_stack_copy(uc, address) {
         return;
     }
     if let Some(target) = uc.data().imports.targets.get(&address).cloned() {
@@ -85,7 +80,8 @@ pub fn on_block(uc: &mut Engine, address: u64) {
         return;
     }
     let tracer = uc.data_mut();
-    if tracer.unpack.ordinary_blocks.len() < ORDINARY_LIMIT && !tracer.discovery.is_special(address)
+    if tracer.unpack.ordinary_blocks.len() < ORDINARY_LIMIT
+        && !tracer.discovery.stack_copy_candidates.contains(&address)
     {
         tracer.unpack.ordinary_blocks.insert(address);
     }
@@ -96,7 +92,8 @@ fn check_restored_entry(uc: &mut Engine, address: u64) -> bool {
     let Some((start, end, name)) = tracer.discovery.packed_range(address) else {
         return false;
     };
-    let observed = tracer.unpack.written_pages.contains(&(address / PAGE_SIZE));
+    let observed =
+        tracer.unpack.written_pages.contains(&(address / PAGE_SIZE)) || uc.mem_dirty(address);
     let kind = if observed {
         EventKind::EmulationReachedUnpackedEntry
     } else {
@@ -111,119 +108,9 @@ fn check_restored_entry(uc: &mut Engine, address: u64) -> bool {
         "section_start": hex(*start),
         "section_end": hex(*end),
         "section_header": tracer.discovery.sections.iter().find(|section| section.start == *start).map(|section| json!({ "raw_size": section.raw_size, "raw_offset": section.raw_offset, "virtual_size": section.virtual_size })),
-        "written_page_count": tracer.unpack.written_pages.len(),
+        "written_page_count": tracer.restored_pages(&uc.mem_dirty_pages()).len(),
     }));
     stop(uc, kind, address, details);
-    return true;
-}
-
-fn accelerate(uc: &mut Engine, address: u64) -> bool {
-    if uc.data().discovery.is_decoder(address) && try_decompress(uc, address) {
-        return true;
-    }
-    if uc.data().discovery.stack_copy_candidates.contains(&address) && try_stack_copy(uc, address) {
-        return true;
-    }
-    let Some(candidate) = uc.data().discovery.crc_loops.get(address).cloned() else {
-        return false;
-    };
-    let tracer = uc.data();
-    let arch = tracer.arch;
-    let (image_start, image_end) = tracer.image_range();
-    let views = file_views(uc);
-    let outcome = accelerate_crc(
-        uc,
-        arch,
-        address,
-        &candidate,
-        image_start,
-        image_end,
-        &views,
-    );
-    return report_crc(uc, address, outcome);
-}
-
-fn file_views(uc: &Engine) -> Vec<(u64, u64)> {
-    return uc
-        .data()
-        .process
-        .files
-        .views()
-        .iter()
-        .map(|view| (view.base, view.base + view.size))
-        .collect();
-}
-
-fn report_crc(uc: &mut Engine, address: u64, outcome: Result<Option<CrcAcceleration>>) -> bool {
-    match outcome {
-        Ok(Some(acceleration)) => {
-            let details = to_object(&acceleration);
-            add_event(uc, EventKind::DiscoveredCrcAccelerated, address, details);
-        }
-        Ok(None) => {}
-        Err(failure) => {
-            stop(
-                uc,
-                EventKind::DiscoveredCrcError,
-                address,
-                to_object(json!({ "error": failure.0 })),
-            );
-            return true;
-        }
-    }
-    return false;
-}
-
-pub fn on_crc_probe(uc: &mut Engine, address: u64) {
-    let tracer = uc.data_mut();
-    let arch = tracer.arch;
-    let (image_start, image_end) = tracer.image_range();
-    let mut probe = tracer
-        .unpack
-        .crc_probes
-        .remove(&address)
-        .unwrap_or_default();
-    let views = file_views(uc);
-    let outcome = visit_crc_probe(uc, arch, &mut probe, image_start, image_end, &views);
-    uc.data_mut().unpack.crc_probes.insert(address, probe);
-    report_crc(uc, address, outcome);
-}
-
-fn try_decompress(uc: &mut Engine, address: u64) -> bool {
-    let discovery = &mut uc.data_mut().discovery;
-    let Some(mut decoders) = discovery.decompressors.take() else {
-        return false;
-    };
-    let ranges = std::mem::take(&mut discovery.packed_ranges);
-    let tracer = uc.data();
-    let (image_start, image_end) = tracer.image_range();
-    let (decompression, reason) = decoders.try_decode(uc, address, image_start, image_end, &ranges);
-    let discovery = &mut uc.data_mut().discovery;
-    discovery.decompressors = Some(decoders);
-    discovery.packed_ranges = ranges;
-    if let Some(reason) = reason {
-        add_event(
-            uc,
-            EventKind::LzmaFallback,
-            address,
-            to_object(json!({ "reason": reason })),
-        );
-    }
-    let Some(decompression) = decompression else {
-        return false;
-    };
-    record_image_write(
-        uc,
-        decompression.destination,
-        decompression.uncompressed_size,
-        0,
-    );
-    add_event(
-        uc,
-        EventKind::LzmaAccelerated,
-        address,
-        to_object(&decompression),
-    );
     return true;
 }
 

@@ -1,8 +1,8 @@
-pub mod accelerate;
 pub mod api;
 pub mod arch;
 pub mod binary;
 pub mod catalog;
+pub mod devirt;
 pub mod diagnostics;
 pub mod error;
 pub mod guest;

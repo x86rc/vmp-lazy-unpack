@@ -2,18 +2,16 @@ use crate::imports::bit64::arx::capture_snapshot;
 use crate::tracer::{Engine, Tracer};
 use crate::windows::PAGE_SIZE;
 
-fn mark_written(tracer: &mut Tracer, address: u64, size: u64) -> bool {
+fn mark_written(tracer: &mut Tracer, address: u64, size: u64) {
     let end = address.saturating_add(size);
-    let mut fresh = false;
     for (start, range_end, _) in &tracer.discovery.packed_ranges {
         let (left, right) = (address.max(*start), end.min(*range_end));
         if left < right {
             for page in left / PAGE_SIZE..=(right - 1) / PAGE_SIZE {
-                fresh |= tracer.unpack.written_pages.insert(page);
+                tracer.unpack.written_pages.insert(page);
             }
         }
     }
-    return fresh;
 }
 
 pub fn on_write(uc: &mut Engine, address: u64, size: usize, value: i64) {
@@ -24,10 +22,8 @@ pub fn on_write(uc: &mut Engine, address: u64, size: usize, value: i64) {
         value
     };
     let tracer = uc.data_mut();
-    let fresh = mark_written(tracer, address, size as u64);
     let imports = &tracer.imports;
-    let interesting = fresh
-        || ((size == 4 || size == 8) && imports.targets.contains_key(&truncated))
+    let interesting = ((size == 4 || size == 8) && imports.targets.contains_key(&truncated))
         || imports
             .arx
             .as_ref()

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,14 +10,11 @@ use object::pe::{
 };
 use serde::Serialize;
 
-use crate::accelerate::crc::discover_crc_probe_heads;
-use crate::accelerate::crc_legacy::discover_crc_loops;
-use crate::accelerate::lzma::{discover_lzma_candidates, DecoderAccelerator};
-use crate::accelerate::{bit32 as accelerate32, bit64 as accelerate64, Convention};
 use crate::api;
 use crate::arch::{for_pe, Arch};
 use crate::binary::find_all;
 use crate::catalog::Catalog;
+use crate::devirt;
 use crate::diagnostics::Diagnostics;
 use crate::error::{error, Result};
 use crate::imports::bit32::bootstrap::preserve_import_lookups;
@@ -55,24 +52,8 @@ pub struct Options<'a> {
     pub imports_only: bool,
 }
 
-fn convention_of(arch: &Arch) -> &'static Convention {
-    if arch.bits == 32 {
-        return &accelerate32::CONVENTION;
-    }
-    return &accelerate64::CONVENTION;
-}
-
 fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
-    let arch = uc.data().arch;
-    let convention = convention_of(arch);
     let image_start = environment.image_start;
-    let crc_loops = discover_crc_loops(pe, convention);
-    let crc_probe_heads: BTreeSet<u64> = discover_crc_probe_heads(pe, arch.bits)
-        .into_iter()
-        .filter(|head| !crc_loops.contains(*head))
-        .collect();
-    let sites = discover_lzma_candidates(pe, convention);
-    let decompressors = DecoderAccelerator::new(pe, &sites, convention);
     let mut stack_copy_candidates = HashSet::new();
     for section in &pe.sections {
         let section_start = image_start + u64::from(section.virtual_address);
@@ -111,9 +92,6 @@ fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
         entry_address: environment.entry,
         sections: ranges,
         packed_ranges,
-        crc_loops,
-        crc_probe_heads,
-        decompressors: Some(decompressors),
         stack_copy_candidates,
         encoded_string_keys: Vec::new(),
     };
@@ -365,11 +343,12 @@ fn rebuild(
 ) -> Result<Reconstruction> {
     let arch = options.arch;
     let tracer = uc.data();
-    let ranges = tracer.restored_ranges();
+    let ranges = tracer.restored_ranges(&uc.mem_dirty_pages());
     let dumped = dump_pe(
         |address, buffer| Ok(uc.mem_read(address, buffer)?),
         mapped_start,
     )?;
+    let original = Pe::load(Rc::clone(&dumped.data));
     let mut dumped = write_devirt_section(uc, dumped)?;
     if arch.bits == 32 {
         dumped = preserve_import_lookups(dumped, pe)?;
@@ -383,6 +362,11 @@ fn rebuild(
     )?;
     let metadata = import_address_metadata(&rebuilt, report, &reconstruction)?;
     export(options.output, &rebuilt, &metadata)?;
+    let written =
+        original.and_then(|original| devirt::export(uc, options.output, &original, &rebuilt));
+    if let Err(failure) = written {
+        console(&format!("devirt output failed {}", failure.0));
+    }
     return Ok(reconstruction);
 }
 
@@ -453,6 +437,16 @@ fn start(
     return Ok((uc, mapped_start));
 }
 
+fn is_text_entrypoint(pe: &Pe) -> bool {
+    let entry = u64::from(pe.optional_header.address_of_entry_point);
+    let code = pe.sections.iter().find(|section| {
+        section.is_executable() && section.characteristics & IMAGE_SCN_MEM_READ.0 != 0
+    });
+    return code.is_some_and(|section| {
+        u64::from(section.virtual_address) <= entry && entry < section.end_rva()
+    });
+}
+
 fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
     let started = Instant::now();
     let image_base = pe.optional_header.image_base;
@@ -467,6 +461,9 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
     console(&format!("loaded {} entry 0x{:x}", name, entry));
+    if is_text_entrypoint(pe) {
+        return Err(error("entrypoint outside vm"));
+    }
     let import_slots = collect_imports(pe)?;
     let (mut uc, mapped_start) = start(options, pe, catalog, &name, &import_slots)?;
     let entry_started = Instant::now();

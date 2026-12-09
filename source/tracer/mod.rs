@@ -11,9 +11,6 @@ use std::rc::Rc;
 
 use x86rc_emu::{Context, Permission, Register};
 
-use crate::accelerate::crc::Probe;
-use crate::accelerate::crc_legacy::CrcLoops;
-use crate::accelerate::lzma::DecoderAccelerator;
 use crate::api::Handler;
 use crate::arch::Arch;
 use crate::binary::write_u32;
@@ -44,9 +41,6 @@ pub struct Discovery {
     pub entry_address: u64,
     pub sections: Vec<Section>,
     pub packed_ranges: Vec<(u64, u64, String)>,
-    pub crc_loops: CrcLoops,
-    pub crc_probe_heads: BTreeSet<u64>,
-    pub decompressors: Option<DecoderAccelerator>,
     pub stack_copy_candidates: HashSet<u64>,
     pub encoded_string_keys: Vec<u32>,
 }
@@ -57,19 +51,6 @@ impl Discovery {
             .packed_ranges
             .iter()
             .find(|(start, end, _)| *start <= address && address < *end);
-    }
-
-    pub fn is_decoder(&self, address: u64) -> bool {
-        return self
-            .decompressors
-            .as_ref()
-            .is_some_and(|decoders| decoders.candidates.contains_key(&address));
-    }
-
-    pub fn is_special(&self, address: u64) -> bool {
-        return self.stack_copy_candidates.contains(&address)
-            || self.crc_loops.contains(address)
-            || self.is_decoder(address);
     }
 }
 
@@ -158,7 +139,6 @@ impl Process {
 pub struct Unpack {
     pub written_pages: HashSet<u64>,
     pub resolved_import_writes: BTreeMap<u64, u64>,
-    pub crc_probes: HashMap<u64, Probe>,
     pub ordinary_blocks: HashSet<u64>,
     pub stop_reason: Option<usize>,
 }
@@ -239,12 +219,26 @@ impl Tracer {
         return self.unpack.stop_reason.is_some();
     }
 
-    pub fn restored_ranges(&self) -> Vec<(u64, u64)> {
-        let mut ranges: Vec<(u64, u64)> = self
-            .unpack
-            .written_pages
+    pub fn restored_pages(&self, dirty: &[u64]) -> BTreeSet<u64> {
+        let ranges = &self.discovery.packed_ranges;
+        let packed = |page: &u64| {
+            ranges
+                .iter()
+                .any(|&(start, end, _)| start < (page + 1) * PAGE_SIZE && page * PAGE_SIZE < end)
+        };
+        return dirty
             .iter()
-            .flat_map(|&page| {
+            .map(|address| address / PAGE_SIZE)
+            .filter(packed)
+            .chain(self.unpack.written_pages.iter().copied())
+            .collect();
+    }
+
+    pub fn restored_ranges(&self, dirty: &[u64]) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = self
+            .restored_pages(dirty)
+            .into_iter()
+            .flat_map(|page| {
                 self.discovery
                     .packed_ranges
                     .iter()

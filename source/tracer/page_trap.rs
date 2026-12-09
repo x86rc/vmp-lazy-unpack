@@ -73,18 +73,6 @@ fn dispatch(uc: &mut Engine, (access, address, size, value): Trap) -> Result<()>
 fn exit_points(uc: &Engine) -> BTreeSet<u64> {
     let discovery = &uc.data().discovery;
     let mut points = BTreeSet::from([discovery.entry_address]);
-    points.extend(
-        discovery
-            .crc_loops
-            .iter()
-            .map(|candidate| candidate.address),
-    );
-    points.extend(
-        discovery
-            .decompressors
-            .iter()
-            .flat_map(|decoders| decoders.candidates.keys().copied()),
-    );
     points.extend(discovery.stack_copy_candidates.iter().copied());
     return points;
 }
