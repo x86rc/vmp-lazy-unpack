@@ -8,9 +8,9 @@ use crate::api::{
 use crate::binary;
 use crate::error::{error, Result};
 use crate::guest::{
-    decode_utf16_strict, read_ascii, read_ptr, read_u32, read_u64_if_set, read_unicode_bytes,
-    read_unicode_string, read_utf16, unicode_string_header, utf16_bytes, write_ptr_if_set,
-    write_u32_if_set, write_u64_if_set,
+    decode_utf16, decode_utf16_strict, read_ascii, read_ptr, read_u32, read_u64_if_set,
+    read_unicode_bytes, read_unicode_string, read_utf16, unicode_string_header, utf16_bytes,
+    write_ptr_if_set, write_u32_if_set, write_u64_if_set,
 };
 use crate::report::{hex, to_object, Object};
 use crate::tracer::{heap_allocate, try_heap_allocate, Engine, Platform, Process};
@@ -152,6 +152,29 @@ pub fn get_module_filename_w(uc: &mut Engine, _call: &Call, args: Arguments) -> 
     let length = encoded.len() as u64 / 2;
     encoded.truncate(2 * (capacity - 1) as usize);
     encoded.extend_from_slice(&[0, 0]);
+    uc.mem_write(buffer, &encoded)?;
+    if length >= capacity {
+        uc.data_mut().process.last_error = ERROR_INSUFFICIENT_BUFFER;
+    }
+    return Reply::value(
+        length.min(capacity),
+        to_object(json!({ "module_path": path })),
+    );
+}
+
+pub fn get_module_filename_a(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let (module, buffer) = (args[0], args[1]);
+    let capacity = args.dword(2);
+    if capacity == 0 {
+        return Reply::status(0);
+    }
+    let Some(path) = uc.data().process.module_paths.get(&module).cloned() else {
+        return set_error(uc, ERROR_MOD_NOT_FOUND, 0);
+    };
+    let mut encoded = path.as_bytes().to_vec();
+    let length = encoded.len() as u64;
+    encoded.truncate((capacity - 1) as usize);
+    encoded.push(0);
     uc.mem_write(buffer, &encoded)?;
     if length >= capacity {
         uc.data_mut().process.last_error = ERROR_INSUFFICIENT_BUFFER;
@@ -345,7 +368,7 @@ fn process_information_blob(uc: &Engine, call: &Call, class: u64) -> Option<Vec<
             put_ptr(call, &mut info, 4 * ptr, PROCESS_ID);
             Some(info)
         }
-        12 if call.arch.bits == 32 => Some(vec![0; 4]),
+        12 => Some(vec![0; 4]),
         21 => Some(process.process_affinity_mask.to_le_bytes()[..ptr as usize].to_vec()),
         7 | 30 => Some(vec![0; ptr as usize]),
         31 => Some(vec![1, 0, 0, 0]),
@@ -1194,6 +1217,379 @@ pub fn set_last_error(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<
     return Reply::status(0);
 }
 
+pub fn tls_alloc(uc: &mut Engine, _call: &Call, _: Arguments) -> Result<Reply> {
+    let process = &mut uc.data_mut().process;
+    let index = process.next_tls_index;
+    process.next_tls_index = index.wrapping_add(1);
+    return Reply::status(u64::from(index));
+}
+
+pub fn tls_free(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    uc.data_mut().process.tls_values.remove(&(args.dword(0) as u32));
+    return Reply::status(1);
+}
+
+pub fn tls_set_value(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let value = args[1] & call.arch.mask;
+    uc.data_mut().process.tls_values.insert(args.dword(0) as u32, value);
+    return Reply::status(1);
+}
+
+pub fn tls_get_value(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let value = uc
+        .data()
+        .process
+        .tls_values
+        .get(&(args.dword(0) as u32))
+        .copied()
+        .unwrap_or(0);
+    return Reply::status(value & call.arch.mask);
+}
+
+pub fn initialize_slist_head(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let size = if call.arch.bits == 64 { 16 } else { 8 };
+    if args[0] != 0 {
+        let zeros = [0u8; 16];
+        uc.mem_write(args[0], &zeros[..size])?;
+    }
+    return Reply::status(0);
+}
+
+fn command_line(uc: &mut Engine, wide: bool) -> Result<u64> {
+    let (cached, path) = {
+        let process = &uc.data().process;
+        let cached = if wide {
+            process.command_line_wide
+        } else {
+            process.command_line_ansi
+        };
+        let path = process
+            .module_paths
+            .get(&process.image_start)
+            .cloned()
+            .unwrap_or_default();
+        (cached, path)
+    };
+    if let Some(address) = cached {
+        return Ok(address);
+    }
+    let text = format!("\"{}\"", path);
+    let mut data = if wide {
+        utf16_bytes(&text)
+    } else {
+        text.into_bytes()
+    };
+    data.extend_from_slice(&[0, 0]);
+    let address = heap_allocate(uc, data.len() as u64)?;
+    uc.mem_write(address, &data)?;
+    let process = &mut uc.data_mut().process;
+    if wide {
+        process.command_line_wide = Some(address);
+    } else {
+        process.command_line_ansi = Some(address);
+    }
+    return Ok(address);
+}
+
+fn environment_strings(uc: &mut Engine, wide: bool) -> Result<u64> {
+    if let Some(address) = uc.data().process.environment_strings {
+        return Ok(address);
+    }
+    let data: &[u8] = if wide { &[0, 0, 0, 0] } else { &[0, 0] };
+    let address = heap_allocate(uc, 8)?;
+    uc.mem_write(address, data)?;
+    uc.data_mut().process.environment_strings = Some(address);
+    return Ok(address);
+}
+
+fn read_c_string(uc: &Engine, address: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut cursor = address;
+    while data.len() < 0x10000 {
+        let byte = uc.mem_read_as_vec(cursor, 1)?[0];
+        if byte == 0 {
+            break;
+        }
+        data.push(byte);
+        cursor += 1;
+    }
+    return Ok(data);
+}
+
+fn wide_to_ansi(text: &str) -> (Vec<u8>, bool) {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut replaced = false;
+    for character in text.chars() {
+        if character.is_ascii() {
+            bytes.push(character as u8);
+        } else {
+            replaced = true;
+            bytes.push(b'?');
+        }
+    }
+    return (bytes, replaced);
+}
+
+const CP_UTF8: u64 = 65001;
+
+pub fn wide_char_to_multi_byte(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let (code_page, source, input) = (args.dword(0), args[2], args.dword(3) as i32);
+    let output = call.stack_slot(uc, 4)?;
+    let capacity = call.stack_slot(uc, 5)? as i32;
+    let used_default = call.stack_slot(uc, 7)?;
+    let details = to_object(json!({
+        "code_page": code_page,
+        "input_length": input,
+        "output_address": hex(output),
+        "output_length": capacity,
+    }));
+    if source == 0 || input == 0 {
+        uc.data_mut().process.last_error = ERROR_INVALID_PARAMETER;
+        return Reply::value(0, details);
+    }
+    let text = if input < 0 {
+        read_utf16(uc, source)?
+    } else {
+        decode_utf16(&uc.mem_read_as_vec(source, input as usize * 2)?)
+    };
+    let (mut data, replaced) = if code_page == CP_UTF8 {
+        (text.as_bytes().to_vec(), false)
+    } else {
+        wide_to_ansi(&text)
+    };
+    let terminated = input < 0;
+    let required = data.len() + usize::from(terminated);
+    if capacity == 0 {
+        write_u32_if_set(uc, used_default, u64::from(replaced))?;
+        return Reply::value(required as u64, details);
+    }
+    if (capacity as usize) < required {
+        uc.data_mut().process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        write_u32_if_set(uc, used_default, u64::from(replaced))?;
+        return Reply::value(0, details);
+    }
+    if terminated {
+        data.push(0);
+    }
+    uc.mem_write(output, &data)?;
+    write_u32_if_set(uc, used_default, u64::from(replaced))?;
+    return Reply::value(required as u64, details);
+}
+
+pub fn multi_byte_to_wide_char(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let (code_page, source, input) = (args.dword(0), args[2], args.dword(3) as i32);
+    let output = call.stack_slot(uc, 4)?;
+    let capacity = call.stack_slot(uc, 5)? as i32;
+    let details = to_object(json!({
+        "code_page": code_page,
+        "input_length": input,
+        "output_address": hex(output),
+        "output_length": capacity,
+    }));
+    if source == 0 {
+        uc.data_mut().process.last_error = ERROR_INVALID_PARAMETER;
+        return Reply::value(0, details);
+    }
+    if input == 0 {
+        return Reply::value(0, details);
+    }
+    let bytes = if input < 0 {
+        read_c_string(uc, source)?
+    } else {
+        uc.mem_read_as_vec(source, input as usize)?
+    };
+    let text = if code_page == CP_UTF8 {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        bytes.iter().map(|&byte| byte as char).collect()
+    };
+    let mut data = utf16_bytes(&text);
+    let terminated = input < 0;
+    let units = text.encode_utf16().count() + usize::from(terminated);
+    if capacity == 0 {
+        return Reply::value(units as u64, details);
+    }
+    if (capacity as usize) < units {
+        uc.data_mut().process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return Reply::value(0, details);
+    }
+    if terminated {
+        data.extend_from_slice(&[0, 0]);
+    }
+    uc.mem_write(output, &data)?;
+    return Reply::value(units as u64, details);
+}
+
+pub fn get_startup_info(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let address = args[0];
+    let size = if call.arch.bits == 64 { 104 } else { 72 };
+    let details = to_object(json!({ "address": hex(address), "size": size }));
+    if address != 0 {
+        let mut info = vec![0u8; size];
+        info[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        uc.mem_write(address, &info)?;
+    }
+    return Reply::value(0, details);
+}
+
+pub fn is_valid_code_page(_uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let code_page = args.dword(0);
+    let valid = matches!(code_page, 0 | 1 | 437 | 932 | 936 | 949 | 1200 | 1252 | 65001);
+    return Reply::status(u64::from(valid));
+}
+
+pub fn get_cp_info(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let code_page = args.dword(0);
+    let output = args[1];
+    let max_char_size: u32 = match code_page {
+        932 | 936 | 949 | 1200 => 2,
+        65001 => 4,
+        _ => 1,
+    };
+    let mut info = vec![0u8; 20];
+    info[..4].copy_from_slice(&max_char_size.to_le_bytes());
+    info[4] = b'?';
+    if output != 0 {
+        uc.mem_write(output, &info)?;
+    }
+    return Reply::status(1);
+}
+
+fn ctype1_flags(character: char) -> u16 {
+    let mut flags = 0x0200u16;
+    if character.is_uppercase() {
+        flags |= 0x0001;
+    }
+    if character.is_lowercase() {
+        flags |= 0x0002;
+    }
+    if character.is_numeric() {
+        flags |= 0x0004;
+    }
+    if character.is_whitespace() {
+        flags |= 0x0008;
+    }
+    if character.is_ascii_punctuation() {
+        flags |= 0x0010;
+    }
+    if character.is_control() {
+        flags |= 0x0020;
+    }
+    if matches!(character, ' ' | '\t') {
+        flags |= 0x0040;
+    }
+    if character.is_ascii_hexdigit() {
+        flags |= 0x0080;
+    }
+    if character.is_alphabetic() {
+        flags |= 0x0100;
+    }
+    return flags;
+}
+
+pub fn get_string_type_w(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let info_type = args.dword(0);
+    let (source, count, output) = (args[1], args.dword(2) as i32, args[3]);
+    if info_type != 1 || source == 0 || output == 0 {
+        return Reply::status(0);
+    }
+    let units: Vec<u16> = if count < 0 {
+        read_utf16(uc, source)?.encode_utf16().collect()
+    } else {
+        uc.mem_read_as_vec(source, count as usize * 2)?
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    };
+    let mut types = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        let flags = char::from_u32(u32::from(unit)).map_or(0x0200, ctype1_flags);
+        types.extend_from_slice(&flags.to_le_bytes());
+    }
+    uc.mem_write(output, &types)?;
+    return Reply::status(1);
+}
+
+pub fn lcmap_string_w(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let (locale, flags, source, count) = (
+        args.dword(0),
+        args.dword(1),
+        args[2],
+        args.dword(3) as i32,
+    );
+    let output = call.stack_slot(uc, 4)?;
+    let capacity = call.stack_slot(uc, 5)? as i32;
+    let details = to_object(json!({
+        "locale": locale,
+        "map_flags": hex(flags),
+        "input_length": count,
+        "output_length": capacity,
+    }));
+    if flags & 0x400 != 0 {
+        uc.data_mut().process.last_error = ERROR_INVALID_PARAMETER;
+        return Reply::value(0, details);
+    }
+    if source == 0 || count == 0 {
+        uc.data_mut().process.last_error = ERROR_INVALID_PARAMETER;
+        return Reply::value(0, details);
+    }
+    let terminated = count < 0;
+    let text = if terminated {
+        read_utf16(uc, source)?
+    } else {
+        decode_utf16(&uc.mem_read_as_vec(source, count as usize * 2)?)
+    };
+    let mapped = if flags & 0x200 != 0 {
+        text.to_uppercase()
+    } else if flags & 0x100 != 0 {
+        text.to_lowercase()
+    } else {
+        text
+    };
+    let mut data = utf16_bytes(&mapped);
+    let units = data.len() / 2 + usize::from(terminated);
+    if capacity == 0 {
+        return Reply::value(units as u64, details);
+    }
+    if (capacity as usize) < units {
+        uc.data_mut().process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return Reply::value(0, details);
+    }
+    if terminated {
+        data.extend_from_slice(&[0, 0]);
+    }
+    uc.mem_write(output, &data)?;
+    return Reply::value(units as u64, details);
+}
+
+pub fn get_system_info(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let output = args[0];
+    if output == 0 {
+        return Reply::status(0);
+    }
+    let ptr = call.arch.ptr_len();
+    let size = if call.arch.bits == 64 { 48 } else { 36 };
+    let architecture: u32 = if call.arch.bits == 64 { 9 } else { 0 };
+    let processor_type: u32 = if call.arch.bits == 64 { 0x8664 } else { 586 };
+    let mut info = vec![0u8; size];
+    info[..4].copy_from_slice(&architecture.to_le_bytes());
+    info[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+    let write_pointer = |info: &mut [u8], offset: usize, value: u64| {
+        info[offset..offset + ptr].copy_from_slice(&value.to_le_bytes()[..ptr]);
+    };
+    write_pointer(&mut info, 8, 0x1_0000);
+    write_pointer(&mut info, 8 + ptr, call.arch.nt.maximum_user_address);
+    write_pointer(&mut info, 8 + 2 * ptr, 1);
+    let offset = 8 + 3 * ptr;
+    info[offset..offset + 4].copy_from_slice(&1u32.to_le_bytes());
+    info[offset + 4..offset + 8].copy_from_slice(&processor_type.to_le_bytes());
+    info[offset + 8..offset + 12].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    info[offset + 12..offset + 14].copy_from_slice(&6u16.to_le_bytes());
+    info[offset + 14..offset + 16].copy_from_slice(&0x5E03u16.to_le_bytes());
+    uc.mem_write(output, &info)?;
+    return Reply::status(0);
+}
+
 pub fn handler(symbol: &str) -> Option<Handler> {
     return match symbol {
         "getversion" => entry(get_version, 0),
@@ -1209,8 +1605,13 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         }
         "loadlibraryexw" => entry(|uc, _, args| module_handle(uc, args[0], true), 3),
         "getmodulefilenamew" => entry(get_module_filename_w, 3),
+        "getmodulefilenamea" => entry(get_module_filename_a, 3),
         "getprocaddress" => entry(get_proc_address, 2),
         "getprocessheap" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 0),
+        "heapcreate" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 3),
+        "heapdestroy" => entry(return_success, 1),
+        "heapsetinformation" | "heapqueryinformation" => entry(return_success, 4),
+        "encodepointer" | "decodepointer" => entry(|_, _, args| Reply::status(args[0]), 1),
         "localalloc" => entry(local_alloc, 2),
         "localfree" => entry(local_free, 1),
         "heapalloc" => entry(|uc, _, args| allocate(uc, args[2]), 3),
@@ -1256,10 +1657,34 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "initializecriticalsectionandspincount" => entry(return_success, 2),
         "initializecriticalsectionex" => entry(return_success, 3),
         "queryperformancecounter" => entry(query_performance_counter, 1),
-        "gettickcount64" => entry(get_tick_count64, 0),
+        "gettickcount64" | "gettickcount" => entry(get_tick_count64, 0),
         "sleep" => entry(sleep, 1),
         "getsystemtimeasfiletime" => entry(get_system_time_as_file_time, 1),
         "setlasterror" => entry(set_last_error, 1),
+        "tlsalloc" | "flsalloc" => entry(tls_alloc, 1),
+        "tlsfree" | "flsfree" => entry(tls_free, 1),
+        "tlssetvalue" | "flssetvalue" => entry(tls_set_value, 2),
+        "tlsgetvalue" | "flsgetvalue" => entry(tls_get_value, 1),
+        "initializeslisthead" => entry(initialize_slist_head, 1),
+        "getcommandlinea" => entry(|uc, _, _| Reply::status(command_line(uc, false)?), 0),
+        "getcommandlinew" => entry(|uc, _, _| Reply::status(command_line(uc, true)?), 0),
+        "getenvironmentstringsw" => entry(|uc, _, _| Reply::status(environment_strings(uc, true)?), 0),
+        "getenvironmentstringsa" => entry(|uc, _, _| Reply::status(environment_strings(uc, false)?), 0),
+        "widechartomultibyte" => entry(wide_char_to_multi_byte, 8),
+        "multibytetowidechar" => entry(multi_byte_to_wide_char, 6),
+        "getstartupinfoa" | "getstartupinfow" => entry(get_startup_info, 1),
+        "getstdhandle" => entry(return_zero, 1),
+        "getfiletype" => entry(return_zero, 1),
+        "sethandlecount" => entry(|_, _, args| Reply::status(args.dword(0)), 1),
+        "createtoolhelp32snapshot" => entry(|_, call, _| Reply::status(call.arch.mask), 2),
+        "getsysteminfo" | "getnativesysteminfo" => entry(get_system_info, 1),
+        "getacp" => entry(|_, _, _| Reply::status(1252), 0),
+        "getoemcp" => entry(|_, _, _| Reply::status(437), 0),
+        "isvalidcodepage" => entry(is_valid_code_page, 1),
+        "getcpinfo" => entry(get_cp_info, 2),
+        "getstringtypew" => entry(get_string_type_w, 4),
+        "lcmapstringw" => entry(lcmap_string_w, 6),
+        "setunhandledexceptionfilter" => entry(return_zero, 1),
         "getlasterror" => entry(|uc, _, _| Reply::status(uc.data().process.last_error), 0),
         "isdebuggerpresent" => entry(return_zero, 0),
         _ => None,

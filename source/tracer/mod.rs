@@ -109,6 +109,11 @@ pub struct Process {
     pub image_heap: (u64, u64),
     pub heap_allocations: HashMap<u64, u64>,
     pub local_allocations: HashSet<u64>,
+    pub tls_values: HashMap<u32, u64>,
+    pub next_tls_index: u32,
+    pub command_line_ansi: Option<u64>,
+    pub command_line_wide: Option<u64>,
+    pub environment_strings: Option<u64>,
 }
 
 impl Process {
@@ -131,6 +136,11 @@ impl Process {
             image_heap: (0, 0),
             heap_allocations: HashMap::new(),
             local_allocations: HashSet::new(),
+            tls_values: HashMap::new(),
+            next_tls_index: 0,
+            command_line_ansi: None,
+            command_line_wide: None,
+            environment_strings: None,
         };
     }
 }
