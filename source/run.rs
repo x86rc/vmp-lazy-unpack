@@ -38,6 +38,7 @@ use crate::windows::{
     self, collect_imports, handler_key, round_up, Environment, SetupInput, HOST_PATH, PAGE_SIZE,
 };
 use crate::x86::REP_MOVSB;
+use crate::x86_extra;
 
 const DEVIRT_SECTION_NAME: [u8; 8] = *b".devirt\0";
 const IMPORT_SECTION_NAME: [u8; 8] = *b".idata\0\0";
@@ -402,6 +403,7 @@ fn start(
         let environment = windows::bit64::process::setup(&mut uc, &input)?;
         (uc, environment)
     };
+    x86_extra::install(&mut uc);
     let next_section = pe.optional_header.image_base + pe.next_section_rva()?;
     map_image_heap(&mut uc, round_up(next_section, PAGE_SIZE))?;
     console("running trace");

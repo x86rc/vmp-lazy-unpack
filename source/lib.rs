@@ -14,3 +14,4 @@ pub mod run;
 pub mod tracer;
 pub mod windows;
 pub mod x86;
+pub mod x86_extra;
