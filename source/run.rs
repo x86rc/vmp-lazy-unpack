@@ -476,10 +476,23 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         stop_reason.is_some_and(|event| event.kind == EventKind::EmulationReachedUnpackedEntry);
     if failure.is_some() || !reached {
         let reason = stop_reason.map_or("no_stop".to_string(), |event| event.kind.name());
-        return Err(error(format!(
-            "unpack failed {}",
-            failure.unwrap_or(reason)
-        )));
+        let detail = stop_reason
+            .and_then(|event| event.details.get("unicode_parameters"))
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|message| !message.is_empty());
+        let mut message = format!("unpack failed {}", failure.unwrap_or(reason));
+        if let Some(detail) = detail {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        return Err(error(message));
     }
     console(&format!(
         "entrypoint reached in {:.1} seconds",
