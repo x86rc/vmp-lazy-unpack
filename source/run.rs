@@ -519,11 +519,17 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
 }
 
 pub fn run(options: &Options) -> Result<()> {
-    let catalog = Rc::new(Catalog::open(options.project_root, options.arch)?);
     let bytes = fs::read(options.input)?;
+    let pe = if options.imports_only {
+        Pe::parse(bytes)?
+    } else {
+        Pe::load(bytes)?
+    };
+    ensure_arch(&pe, options.arch)?;
+    let mut catalog = Catalog::open(options.project_root, options.arch)?;
+    catalog.add_local_modules(options.input, &pe)?;
+    let catalog = Rc::new(catalog);
     if options.imports_only {
-        let pe = Pe::parse(bytes)?;
-        ensure_arch(&pe, options.arch)?;
         let (rebuilt, reconstruction, recovered) =
             recover_static_imports(pe, &catalog, options.arch)?;
         let metadata = static_import_metadata(&rebuilt, &recovered, &reconstruction)?;
@@ -531,8 +537,6 @@ pub fn run(options: &Options) -> Result<()> {
         console_reconstruction(&reconstruction);
         return Ok(());
     }
-    let pe = Pe::load(bytes)?;
-    ensure_arch(&pe, options.arch)?;
     return unpack(options, &pe, &catalog);
 }
 

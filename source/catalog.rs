@@ -13,7 +13,7 @@ use crate::arch::{for_machine, Arch};
 use crate::binary::read_u32;
 use crate::error::{error, Result};
 use crate::pe::Pe;
-use crate::windows::NTDLL;
+use crate::windows::{normalize_module_name, NTDLL};
 use crate::x86::decode_all;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -498,6 +498,50 @@ impl Catalog {
             machine,
             declared_wow64: document.wow64,
         });
+    }
+
+    pub fn add_local_modules(&mut self, input: &Path, pe: &Pe) -> Result<()> {
+        let directory = input
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(entries) = fs::read_dir(directory) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(extension) = path.extension() else {
+                    continue;
+                };
+                if !extension.eq_ignore_ascii_case("dll") {
+                    continue;
+                }
+                let Some(name) = path.file_name().map(|name| name.to_string_lossy().to_lowercase())
+                else {
+                    continue;
+                };
+                self.add_module_file(&path, name);
+            }
+        }
+        for descriptor in pe.imports()? {
+            let name = normalize_module_name(&descriptor.dll);
+            self.add_module_file(&directory.join(&name), name);
+        }
+        return Ok(());
+    }
+
+    fn add_module_file(&mut self, path: &Path, name: String) {
+        if self.modules.contains_key(&name) {
+            return;
+        }
+        let Ok(data) = fs::read(path) else {
+            return;
+        };
+        let Ok(pe) = Pe::load(data) else {
+            return;
+        };
+        let Ok(exports) = module_exports(&pe, self.arch) else {
+            return;
+        };
+        self.modules.insert(name, exports);
     }
 
     pub fn wow64(&self) -> Result<bool> {
