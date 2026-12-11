@@ -294,7 +294,9 @@ impl XorImportDecoder<'_> {
     pub fn recover(&self, image: &[u8]) -> Result<EncodedImports> {
         let mut modules: Vec<ModuleScan<'_>> = Vec::with_capacity(self.module_bases.len());
         for (module, base) in self.module_bases {
-            let exports = self.catalog.exports(module)?;
+            let Ok(exports) = self.catalog.exports(module) else {
+                continue;
+            };
             if !module.is_ascii() {
                 return Err(error("non ascii import name"));
             }

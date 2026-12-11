@@ -21,6 +21,7 @@ use crate::catalog::Catalog;
 use crate::error::{error, Result};
 use crate::guest::write_ptr;
 use crate::imports::{ImportKey, SlotMap, Symbol};
+use crate::log::console;
 use crate::pe::{headers_mut, pod_mut, with_optional, word, HeadersMut, OptionalHeaderMut, Pe};
 use crate::report::ModuleImage;
 
@@ -249,7 +250,10 @@ fn collect_module_symbols(
         .collect();
     ntdll_symbols.extend(mirrored);
     for (module_name, symbols) in &mut modules {
-        for record in catalog.exports(module_name)? {
+        let Ok(records) = catalog.exports(module_name) else {
+            continue;
+        };
+        for record in records {
             let ordinal =
                 u16::try_from(record.ordinal).map_err(|_| error("export ordinal out of range"))?;
             symbols.insert(Symbol::Ordinal(ordinal));
@@ -269,7 +273,8 @@ pub fn build_emu_module_blob<'a>(
     module_base: u64,
 ) -> Result<(Vec<u8>, Vec<(&'a Symbol, u64)>)> {
     let arch = format.arch();
-    let records = catalog.exports(module_name)?;
+    let records = catalog.exports(module_name).ok();
+    let records = records.unwrap_or_default();
     let by_name: HashMap<&str, u64> = records
         .iter()
         .filter_map(|record| {
@@ -278,17 +283,54 @@ pub fn build_emu_module_blob<'a>(
         })
         .collect();
     let ordinals: HashSet<u64> = records.iter().map(|record| record.ordinal).collect();
+    let requested_max = symbols
+        .iter()
+        .filter_map(|symbol| match symbol {
+            Symbol::Ordinal(ordinal) => Some(u64::from(*ordinal)),
+            Symbol::Name(_) => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut next_synthetic = ordinals
+        .iter()
+        .max()
+        .copied()
+        .unwrap_or(0)
+        .max(requested_max)
+        + 1;
     let mut named: Vec<(&str, u64)> = Vec::new();
     let mut assignments: Vec<(&Symbol, u64)> = Vec::with_capacity(symbols.len());
     for symbol in symbols {
-        let requested = match symbol {
-            Symbol::Ordinal(ordinal) => Some(u64::from(*ordinal)),
-            Symbol::Name(name) => by_name.get(name.as_str()).copied(),
+        let index = match symbol {
+            Symbol::Ordinal(ordinal) => {
+                let ordinal = u64::from(*ordinal);
+                if ordinal < 1 || !ordinals.contains(&ordinal) {
+                    if module_name == NTDLL {
+                        return Err(error(format!(
+                            "export not in catalog {} {}",
+                            module_name, symbol
+                        )));
+                    }
+                    console(&format!("stubbed import {} {}", module_name, symbol));
+                }
+                ordinal.saturating_sub(1)
+            }
+            Symbol::Name(name) => match by_name.get(name.as_str()) {
+                Some(ordinal) if *ordinal >= 1 => ordinal - 1,
+                _ if module_name == NTDLL => {
+                    return Err(error(format!(
+                        "export not in catalog {} {}",
+                        module_name, symbol
+                    )))
+                }
+                _ => {
+                    console(&format!("stubbed import {} {}", module_name, symbol));
+                    let index = next_synthetic - 1;
+                    next_synthetic += 1;
+                    index
+                }
+            },
         };
-        let index = requested
-            .filter(|ordinal| *ordinal >= 1 && ordinals.contains(ordinal))
-            .map(|ordinal| ordinal - 1)
-            .ok_or_else(|| error(format!("export not in catalog {} {}", module_name, symbol)))?;
         assignments.push((symbol, index));
         if let Symbol::Name(name) = symbol {
             named.push((name.as_str(), index));
