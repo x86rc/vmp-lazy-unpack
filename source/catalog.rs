@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
@@ -13,7 +14,7 @@ use crate::arch::{for_machine, Arch};
 use crate::binary::read_u32;
 use crate::error::{error, Result};
 use crate::pe::Pe;
-use crate::windows::NTDLL;
+use crate::windows::{basename, system32_path, NTDLL};
 use crate::x86::decode_all;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,11 +37,17 @@ pub struct WindowsVersion {
     pub suite_mask: u32,
 }
 
+struct LocalModule {
+    path: PathBuf,
+    exports: OnceCell<Vec<ExportRecord>>,
+}
+
 pub struct Catalog {
     pub directory: PathBuf,
     pub arch: &'static Arch,
     pub windows: WindowsVersion,
     pub modules: BTreeMap<String, Vec<ExportRecord>>,
+    local_modules: BTreeMap<String, LocalModule>,
     pub api_sets: BTreeMap<String, String>,
     pub ntdll_bytes: Rc<Vec<u8>>,
     machine: u16,
@@ -377,6 +384,7 @@ fn capture(output: &Path, arch: &'static Arch) -> Result<()> {
         arch,
         windows,
         modules: system.modules,
+        local_modules: BTreeMap::new(),
         api_sets: system.api_sets,
         ntdll_bytes,
         machine: arch.machine,
@@ -493,11 +501,63 @@ impl Catalog {
             arch,
             windows,
             modules,
+            local_modules: BTreeMap::new(),
             api_sets: document.api_sets,
             ntdll_bytes,
             machine,
             declared_wow64: document.wow64,
         });
+    }
+
+    pub fn add_local_modules(&mut self, pe: &Pe, input: &Path) -> Result<()> {
+        let mut paths: Vec<PathBuf> = pe
+            .imports()?
+            .iter()
+            .filter(|descriptor| basename(&descriptor.dll) == descriptor.dll)
+            .map(|descriptor| input.with_file_name(&descriptor.dll))
+            .filter(|path| path.is_file())
+            .collect();
+        if let Some(entries) = input.parent().and_then(|parent| fs::read_dir(parent).ok()) {
+            paths.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
+            }));
+        }
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let name = name.to_lowercase();
+            if name.is_ascii()
+                && !self.modules.contains_key(&name)
+                && !self.api_sets.contains_key(&name)
+            {
+                let exports = OnceCell::new();
+                self.local_modules
+                    .entry(name)
+                    .or_insert(LocalModule { path, exports });
+            }
+        }
+        return Ok(());
+    }
+
+    pub fn module_names(&self) -> impl Iterator<Item = &str> {
+        return self
+            .modules
+            .keys()
+            .chain(self.local_modules.keys())
+            .map(String::as_str);
+    }
+
+    pub fn is_local_module(&self, name: &str) -> bool {
+        return self.local_modules.contains_key(name);
+    }
+
+    pub fn module_path(&self, name: &str) -> String {
+        return match self.local_modules.get(name) {
+            Some(module) => module.path.display().to_string(),
+            None => system32_path(name),
+        };
     }
 
     pub fn wow64(&self) -> Result<bool> {
@@ -523,11 +583,18 @@ impl Catalog {
             }
             current = target;
         }
-        return self
-            .modules
+        if let Some(exports) = self.modules.get(current) {
+            return Ok(exports);
+        }
+        let module = self
+            .local_modules
             .get(current)
-            .map(Vec::as_slice)
-            .ok_or_else(|| error(format!("module missing from catalog {}", current)));
+            .ok_or_else(|| error(format!("module missing from catalog {}", current)))?;
+        if let Some(exports) = module.exports.get() {
+            return Ok(exports);
+        }
+        let exports = module_exports(&Pe::load(fs::read(&module.path)?)?, self.arch)?;
+        return Ok(module.exports.get_or_init(|| exports));
     }
 
     pub fn syscall_catalog(&self) -> Result<HashMap<u64, Vec<String>>> {

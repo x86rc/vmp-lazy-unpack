@@ -11,17 +11,22 @@ use std::rc::Rc;
 
 use x86rc_emu::{Context, Permission, Register};
 
-use crate::api::Handler;
+use crate::api::{self, Handler};
 use crate::arch::Arch;
 use crate::binary::write_u32;
 use crate::catalog::Catalog;
 use crate::diagnostics::Diagnostics;
 use crate::error::{error, Error, Result};
 use crate::imports::bit64::arx::ArxImportDecoder;
-use crate::imports::Targets;
+use crate::imports::{ImportTarget, Symbol, Targets};
 use crate::report::{Event, EventKind, Object};
+use crate::windows::bit32::wow64::Bit32Modules;
+use crate::windows::bit64::process::Bit64Modules;
 use crate::windows::files::FileModel;
-use crate::windows::{round_up, ExportKey, NTDLL, PAGE_SIZE};
+use crate::windows::{
+    add_export_symbols, handler_key, map_emu_module, round_up, EmuModules, ExportKey, NTDLL,
+    PAGE_SIZE,
+};
 
 pub type Engine = x86rc_emu::Engine<Tracer>;
 
@@ -41,16 +46,24 @@ pub struct Discovery {
     pub entry_address: u64,
     pub sections: Vec<Section>,
     pub packed_ranges: Vec<(u64, u64, String)>,
+    pub loader_exit_ranges: Vec<(u64, u64, String)>,
     pub stack_copy_candidates: HashSet<u64>,
     pub encoded_string_keys: Vec<u32>,
 }
 
+fn range_at(ranges: &[(u64, u64, String)], address: u64) -> Option<&(u64, u64, String)> {
+    return ranges
+        .iter()
+        .find(|(start, end, _)| *start <= address && address < *end);
+}
+
 impl Discovery {
     pub fn packed_range(&self, address: u64) -> Option<&(u64, u64, String)> {
-        return self
-            .packed_ranges
-            .iter()
-            .find(|(start, end, _)| *start <= address && address < *end);
+        return range_at(&self.packed_ranges, address);
+    }
+
+    pub fn loader_exit_range(&self, address: u64) -> Option<&(u64, u64, String)> {
+        return range_at(&self.loader_exit_ranges, address);
     }
 }
 
@@ -394,6 +407,60 @@ pub fn map_image_heap(uc: &mut Engine, start: u64) -> Result<()> {
     process.heap_cursor = start;
     process.heap_end = end;
     Ok(())
+}
+
+pub fn load_emu_module(uc: &mut Engine, name: &str) -> Result<()> {
+    let tracer = uc.data();
+    let catalog = Rc::clone(&tracer.catalog);
+    let Ok(records) = catalog.exports(name) else {
+        return Ok(());
+    };
+    let mut symbols = BTreeSet::new();
+    add_export_symbols(&mut symbols, records)?;
+    let arch = tracer.arch;
+    let base =
+        arch.emu_module_base + tracer.process.module_bases.len() as u64 * arch.emu_module_stride;
+    let wow64 = match &tracer.platform {
+        Platform::Bit32(state) => Some(state.wow64),
+        Platform::Bit64(_) => None,
+    };
+    let argument_count =
+        |symbol: &str| api::bit32::handler(symbol).map(|handler| handler.argument_count);
+    let mut modules = EmuModules::default();
+    match wow64 {
+        Some(wow64) => {
+            let format = Bit32Modules {
+                wow64,
+                argument_count: &argument_count,
+            };
+            map_emu_module(uc, &catalog, &format, name, &symbols, base, &mut modules)?;
+        }
+        None => map_emu_module(
+            uc,
+            &catalog,
+            &Bit64Modules,
+            name,
+            &symbols,
+            base,
+            &mut modules,
+        )?,
+    }
+    let tracer = uc.data_mut();
+    for (target, key) in modules.target_labels {
+        let handler = match &key.1 {
+            Symbol::Name(name) => api::handler(&tracer.platform, &handler_key(name)),
+            Symbol::Ordinal(_) => None,
+        };
+        tracer
+            .imports
+            .targets
+            .insert(target, Rc::new(ImportTarget { key, handler }));
+    }
+    let process = &mut tracer.process;
+    process.export_lookup.extend(modules.export_lookup);
+    process.module_bases.extend(modules.module_bases);
+    process.module_paths.insert(base, catalog.module_path(name));
+    return Ok(());
 }
 
 pub fn try_heap_allocate(uc: &mut Engine, size: u64) -> Result<Option<u64>> {

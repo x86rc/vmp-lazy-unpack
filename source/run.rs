@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,14 +17,16 @@ use crate::catalog::Catalog;
 use crate::devirt;
 use crate::diagnostics::Diagnostics;
 use crate::error::{error, Result};
+use crate::guest;
 use crate::imports::bit32::bootstrap::preserve_import_lookups;
 use crate::imports::bit64::arx::ArxImportDecoder;
-use crate::imports::static_only::{recover_static_imports, static_import_metadata};
+use crate::imports::static_only::{
+    find_static_imports, recover_static_imports, static_import_metadata,
+};
 use crate::imports::xor::{recover_keys, XorImportDecoder};
 use crate::imports::{
-    backend_for, console_reconstruction, import_address_metadata, reconstruct_imports,
-    EncodedImport, Exceptions, ImportKey, ImportRecord, ImportReport, ImportTarget, Reconstruction,
-    SlotMap, Symbol, Targets,
+    backend_for, console_reconstruction, import_address_metadata, reconstruct_imports, Exceptions,
+    ImportKey, ImportRecord, ImportReport, ImportTarget, Reconstruction, SlotMap, Symbol, Targets,
 };
 use crate::log::console;
 use crate::pe::dump::dump_pe;
@@ -82,16 +84,27 @@ fn discover(uc: &mut Engine, pe: &Pe, environment: &Environment) -> Result<()> {
             virtual_size: section.virtual_size.into(),
         });
     }
-    let packed_ranges = ranges
+    let packed_ranges: Vec<(u64, u64, String)> = ranges
         .iter()
         .zip(&sections)
         .filter(|(_, section)| section.size_of_raw_data == 0 && section.virtual_size != 0)
+        .map(|(range, _)| (range.start, range.end, range.name.clone()))
+        .collect();
+    let loader_exit_ranges = ranges
+        .iter()
+        .zip(&sections)
+        .filter(|(range, section)| {
+            packed_ranges.is_empty()
+                && section.is_executable()
+                && !(range.start..range.end).contains(&environment.entry)
+        })
         .map(|(range, _)| (range.start, range.end, range.name.clone()))
         .collect();
     uc.data_mut().discovery = Discovery {
         entry_address: environment.entry,
         sections: ranges,
         packed_ranges,
+        loader_exit_ranges,
         stack_copy_candidates,
         encoded_string_keys: Vec::new(),
     };
@@ -146,7 +159,7 @@ fn install_environment(
         .modules
         .module_bases
         .iter()
-        .map(|(name, base)| (*base, windows::system32_path(name)))
+        .map(|(name, base)| (*base, tracer.catalog.module_path(name)))
         .collect();
     process
         .module_paths
@@ -238,31 +251,27 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             }
         }
     }
-    let mut encoded: Vec<EncodedImport> = Vec::new();
     let arx = tracer
         .imports
         .arx
         .as_ref()
         .filter(|arx| !arx.observations.is_empty());
-    let keys = &tracer.discovery.encoded_string_keys;
-    if !keys.is_empty() || arx.is_some() {
-        let image =
-            uc.mem_read_as_vec(image_base, (tracer.process.image_end - image_base) as usize)?;
-        if !keys.is_empty() {
-            let decoder = XorImportDecoder {
-                image_base,
-                module_bases: &tracer.process.module_bases,
-                export_lookup: Some(&tracer.process.export_lookup),
-                catalog: &tracer.catalog,
-                string_keys: keys,
-                arch,
-                require_initialized: false,
-            };
-            encoded = decoder.recover(&image)?.imports;
-        }
-        if let Some(arx) = arx.filter(|_| encoded.is_empty()) {
-            encoded = arx.recover(&image, &tracer.imports.targets)?;
-        }
+    let image = uc.mem_read_as_vec(image_base, (tracer.process.image_end - image_base) as usize)?;
+    let bootstrap_modules: BTreeSet<&str> =
+        import_slots.iter().map(|(_, key)| key.0.as_str()).collect();
+    let decoder = XorImportDecoder {
+        image_base,
+        module_bases: &tracer.process.module_bases,
+        export_lookup: Some(&tracer.process.export_lookup),
+        catalog: &tracer.catalog,
+        string_keys: &tracer.discovery.encoded_string_keys,
+        bootstrap_modules: &bootstrap_modules,
+        arch,
+        require_initialized: false,
+    };
+    let mut encoded = decoder.recover(&image)?.imports;
+    if let Some(arx) = arx.filter(|_| encoded.is_empty()) {
+        encoded = arx.recover(&image, &tracer.imports.targets)?;
     }
     return Ok(ImportReport {
         image_base,
@@ -431,7 +440,7 @@ fn start(
         .collect();
     tracer.imports.syscall_catalog = syscalls;
     console(&format!(
-        "completed in {:.1} seconds",
+        "finished in {:.1} seconds",
         setup_finished.elapsed().as_secs_f64()
     ));
     return Ok((uc, mapped_start));
@@ -447,8 +456,11 @@ fn is_text_entrypoint(pe: &Pe) -> bool {
     });
 }
 
-fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
-    let started = Instant::now();
+fn emulate_to_entry(
+    options: &Options,
+    pe: &Pe,
+    catalog: &Rc<Catalog>,
+) -> Result<(Engine, u64, ImportReport)> {
     let image_base = pe.optional_header.image_base;
     let entry = windows::entry_point(pe);
     let image_end = image_base + pe.image_size();
@@ -484,6 +496,49 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         entry_started.elapsed().as_secs_f64()
     ));
     let report = import_report(&uc, &import_slots)?;
+    return Ok((uc, mapped_start, report));
+}
+
+fn recover_emulated_imports(options: &Options, mut pe: Pe, catalog: &Rc<Catalog>) -> Result<()> {
+    let (uc, _, report) = emulate_to_entry(options, &pe, catalog)?;
+    let arch = options.arch;
+    let slots = report
+        .encoded_imports
+        .iter()
+        .map(|record| record.slot_rva)
+        .chain(report.resolved_imports.iter().map(|record| record.slot_rva));
+    for slot in slots {
+        let offset = pe.file_offset(slot, arch.ptr)?;
+        let value = guest::read_ptr(&uc, arch, report.image_base + slot)?;
+        arch.write_ptr(pe.data_mut(), offset, value)?;
+    }
+    let ranges: Vec<(u64, u64)> = pe
+        .sections
+        .iter()
+        .map(|section| (u64::from(section.virtual_address), section.end_rva()))
+        .collect();
+    let evidence = ImportReport {
+        recovered_iat: Vec::new(),
+        ..report
+    };
+    let (rebuilt, reconstruction) = reconstruct_imports(
+        backend_for(arch),
+        pe,
+        &evidence,
+        &ranges,
+        Some(&uc.data().imports.targets),
+    )?;
+    let metadata = import_address_metadata(&rebuilt, &evidence, &reconstruction)?;
+    export(options.output, &rebuilt, &metadata)?;
+    console_reconstruction(&reconstruction);
+    return Ok(());
+}
+
+fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
+    let (uc, mapped_start, report) = emulate_to_entry(options, pe, catalog)?;
+    if uc.data().discovery.packed_ranges.is_empty() {
+        return Err(error("file not packed"));
+    }
     console("rebuilding binary");
     let reconstruction = rebuild(&uc, pe, &report, options, mapped_start)
         .map_err(|failure| error(format!("export failed {}", failure.0)))?;
@@ -496,29 +551,43 @@ fn unpack(options: &Options, pe: &Pe, catalog: &Rc<Catalog>) -> Result<()> {
         }
         Exceptions::Repaired { .. } => {}
     }
-    console(&format!(
-        "{} seconds elapsed",
-        started.elapsed().as_secs_f64().round()
-    ));
+    return Ok(());
+}
+
+fn recover_imports(options: &Options, pe: Pe, catalog: &Rc<Catalog>) -> Result<()> {
+    let recovered = find_static_imports(&pe, catalog, options.arch)?;
+    if recovered.imports.is_empty() {
+        return recover_emulated_imports(options, pe, catalog);
+    }
+    let (rebuilt, reconstruction) = recover_static_imports(pe, options.arch, &recovered)?;
+    let metadata = static_import_metadata(&rebuilt, &recovered, &reconstruction)?;
+    export(options.output, &rebuilt, &metadata)?;
+    console_reconstruction(&reconstruction);
     return Ok(());
 }
 
 pub fn run(options: &Options) -> Result<()> {
-    let catalog = Rc::new(Catalog::open(options.project_root, options.arch)?);
+    let started = Instant::now();
     let bytes = fs::read(options.input)?;
-    if options.imports_only {
-        let pe = Pe::parse(bytes)?;
-        ensure_arch(&pe, options.arch)?;
-        let (rebuilt, reconstruction, recovered) =
-            recover_static_imports(pe, &catalog, options.arch)?;
-        let metadata = static_import_metadata(&rebuilt, &recovered, &reconstruction)?;
-        export(options.output, &rebuilt, &metadata)?;
-        console_reconstruction(&reconstruction);
-        return Ok(());
-    }
-    let pe = Pe::load(bytes)?;
+    let pe = if options.imports_only {
+        Pe::parse(bytes)?
+    } else {
+        Pe::load(bytes)?
+    };
     ensure_arch(&pe, options.arch)?;
-    return unpack(options, &pe, &catalog);
+    let mut catalog = Catalog::open(options.project_root, options.arch)?;
+    catalog.add_local_modules(&pe, options.input)?;
+    let catalog = Rc::new(catalog);
+    if options.imports_only {
+        recover_imports(options, pe, &catalog)?;
+    } else {
+        unpack(options, &pe, &catalog)?;
+    }
+    console(&format!(
+        "{:.1} seconds elapsed",
+        started.elapsed().as_secs_f64()
+    ));
+    return Ok(());
 }
 
 pub fn project_root() -> PathBuf {

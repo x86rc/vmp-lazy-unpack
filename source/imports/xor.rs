@@ -1,9 +1,9 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::arch::Arch;
 use crate::binary::{encode_u32, find_all, read_i32, read_u32};
-use crate::catalog::{Catalog, ExportRecord};
+use crate::catalog::Catalog;
 use crate::error::{error, Result};
 use crate::imports::{EncodedImport, EncodedImports, EncodedMetadata, EncodedTable, Symbol};
 use crate::pe::Pe;
@@ -23,41 +23,30 @@ fn keystream(key: u32, index: usize) -> u8 {
         & 255) as u8;
 }
 
-fn apply_keystream(data: &mut [u8], key: u32) {
-    for (index, byte) in data.iter_mut().enumerate() {
-        *byte ^= keystream(key, index);
-    }
-}
-
-fn recover_key(window: &[u8], plain: &[u8; 26]) -> Option<u32> {
-    let mut stream = [0u8; 26];
-    stream[0] = window[0] ^ plain[0];
-    for index in 1..stream.len() {
-        stream[index] = (window[index] ^ plain[index]).wrapping_sub(index as u8);
-        if stream[index] & 254 != (stream[index - 1] << 1) & 254 {
+fn solve_key(window: &[u8], plain: &[u8]) -> Option<(u32, u32)> {
+    let (mut key, mut mask) = (0u32, 0u32);
+    for index in 0..plain.len() {
+        let stream = (window[index] ^ plain[index]).wrapping_sub(index as u8);
+        let shift = (index & 31) as u32;
+        let bits = u32::from(stream).rotate_right(shift);
+        let covered = 255u32.rotate_right(shift);
+        if (key ^ bits) & mask & covered != 0 {
             return None;
         }
+        key |= bits;
+        mask |= covered;
     }
-    let mut key = u32::from(stream[0]);
-    for index in 1..25 {
-        key |= u32::from(stream[index] & 1) << (32 - index);
-    }
-    for index in 0..stream.len() {
-        if window[index] ^ keystream(key, index) != plain[index] {
-            return None;
-        }
-    }
-    return Some(key);
+    return Some((key, mask));
 }
 
 pub fn recover_keys(buffer: &[u8]) -> Vec<u32> {
     let mut keys: Vec<u32> = Vec::new();
     for plain in KNOWN_QUERIES {
         for window in buffer.windows(plain.len()) {
-            let Some(key) = recover_key(window, plain) else {
+            let Some((key, mask)) = solve_key(window, plain) else {
                 continue;
             };
-            if !keys.contains(&key) {
+            if mask == u32::MAX && !keys.contains(&key) {
                 keys.push(key);
             }
         }
@@ -95,7 +84,7 @@ pub fn validate_metadata(pe: &Pe, record: &EncodedImport) -> Result<bool> {
     return Ok(u64::from(slot) == record.slot_rva && key == record.key);
 }
 
-fn encode_spelling(module: &str, spelling: usize, key: u32) -> Vec<u8> {
+fn module_spelling(module: &str, spelling: usize) -> Vec<u8> {
     let mut spelled = match spelling {
         0 => module.as_bytes().to_vec(),
         1 => module.to_ascii_uppercase().into_bytes(),
@@ -114,35 +103,28 @@ fn encode_spelling(module: &str, spelling: usize, key: u32) -> Vec<u8> {
         }
     };
     spelled.push(0);
-    apply_keystream(&mut spelled, key);
     return spelled;
-}
-
-struct Lookup<'a> {
-    by_name: HashMap<&'a str, u64>,
-    ordinals: HashSet<u64>,
 }
 
 struct ModuleScan<'a> {
     module: &'a str,
     base: u64,
-    exports: &'a [ExportRecord],
-    lookup: OnceCell<Lookup<'a>>,
+    catalog: &'a Catalog,
+    ordinals: OnceCell<HashMap<&'a str, u64>>,
 }
 
 impl<'a> ModuleScan<'a> {
-    fn lookup(&self) -> &Lookup<'a> {
-        return self.lookup.get_or_init(|| {
-            let mut by_name = HashMap::new();
-            let mut ordinals = HashSet::new();
-            for item in self.exports {
-                if let Some(name) = item.name.as_deref().filter(|name| !name.is_empty()) {
-                    by_name.insert(name, item.ordinal);
-                }
-                ordinals.insert(item.ordinal);
+    fn ordinals(&self) -> Result<&HashMap<&'a str, u64>> {
+        if let Some(ordinals) = self.ordinals.get() {
+            return Ok(ordinals);
+        }
+        let mut ordinals = HashMap::new();
+        for item in self.catalog.exports(self.module)? {
+            if let Some(name) = item.name.as_deref().filter(|name| !name.is_empty()) {
+                ordinals.insert(name, item.ordinal);
             }
-            return Lookup { by_name, ordinals };
-        });
+        }
+        return Ok(self.ordinals.get_or_init(|| ordinals));
     }
 }
 
@@ -150,7 +132,6 @@ impl<'a> ModuleScan<'a> {
 struct Hit {
     module: usize,
     key: usize,
-    spelling: usize,
     name_rva: usize,
 }
 
@@ -160,6 +141,7 @@ pub struct XorImportDecoder<'a> {
     pub export_lookup: Option<&'a HashMap<(u64, ExportKey), u64>>,
     pub catalog: &'a Catalog,
     pub string_keys: &'a [u32],
+    pub bootstrap_modules: &'a BTreeSet<&'a str>,
     pub arch: &'a Arch,
     pub require_initialized: bool,
 }
@@ -172,43 +154,32 @@ impl XorImportDecoder<'_> {
         modules: &[ModuleScan<'_>],
         hits: &mut Vec<Hit>,
     ) {
-        let mut needles: Vec<(Vec<u8>, usize, usize)> = Vec::new();
-        for (module_index, module) in modules.iter().enumerate() {
-            let module_start = needles.len();
-            for spelling in 0..SPELLINGS {
-                let candidate = encode_spelling(module.module, spelling, key);
-                if needles[module_start..]
-                    .iter()
-                    .any(|(known, _, _)| *known == candidate)
-                {
-                    continue;
-                }
-                needles.push((candidate, module_index, spelling));
-            }
-        }
-        needles.sort();
-        let mut first = [false; 256];
-        for (needle, _, _) in &needles {
-            first[usize::from(needle[0])] = true;
-        }
-        for (position, byte) in image.iter().enumerate() {
-            if !first[usize::from(*byte)] {
-                continue;
-            }
-            let rest = &image[position..];
-            let start = needles.partition_point(|(needle, _, _)| {
-                needle.as_slice() < &rest[..needle.len().min(rest.len())]
-            });
-            for (needle, module, spelling) in &needles[start..] {
-                if !rest.starts_with(needle) {
+        let names: HashMap<&[u8], usize> = modules
+            .iter()
+            .enumerate()
+            .map(|(index, module)| (module.module.as_bytes(), index))
+            .collect();
+        let longest = names.keys().map(|name| name.len()).max().unwrap_or(0);
+        let stream: Vec<u8> = (0..=longest).map(|index| keystream(key, index)).collect();
+        let mut name: Vec<u8> = Vec::with_capacity(longest);
+        for name_rva in 0..image.len() {
+            name.clear();
+            for (byte, mask) in image[name_rva..].iter().zip(&stream) {
+                let value = (byte ^ mask).to_ascii_lowercase();
+                if value == 0 {
+                    if let Some(&module) = names.get(name.as_slice()) {
+                        hits.push(Hit {
+                            module,
+                            key: key_index,
+                            name_rva,
+                        });
+                    }
                     break;
                 }
-                hits.push(Hit {
-                    module: *module,
-                    key: key_index,
-                    spelling: *spelling,
-                    name_rva: position,
-                });
+                if !(32..=126).contains(&value) {
+                    break;
+                }
+                name.push(value);
             }
         }
     }
@@ -220,7 +191,6 @@ impl XorImportDecoder<'_> {
         string_key: u32,
         table_rva: usize,
     ) -> Result<Option<(Vec<EncodedImport>, usize)>> {
-        let lookup = module.lookup();
         let slot_size = self.arch.ptr_len();
         let mut records: Vec<EncodedImport> = Vec::new();
         let mut cursor = table_rva + 4;
@@ -252,12 +222,12 @@ impl XorImportDecoder<'_> {
                 let Some(symbol) = decode_name(image, u64::from(name), string_key) else {
                     return Ok(None);
                 };
-                let Some(&ordinal) = lookup.by_name.get(symbol.as_str()) else {
+                let Some(&ordinal) = module.ordinals()?.get(symbol.as_str()) else {
                     return Ok(None);
                 };
                 (Symbol::Name(symbol), ordinal)
             };
-            if !lookup.ordinals.contains(&ordinal) || ordinal < 1 {
+            if ordinal < 1 {
                 return Ok(None);
             }
             let emu_address = match self.export_lookup {
@@ -291,22 +261,87 @@ impl XorImportDecoder<'_> {
         return Ok(None);
     }
 
+    fn get_table_key(
+        &self,
+        image: &[u8],
+        module: &ModuleScan<'_>,
+        table_rva: usize,
+        known: u32,
+        unknown: u32,
+    ) -> Result<Option<u32>> {
+        let mut found = None;
+        let mut rest = 0u32;
+        loop {
+            let key = known | rest;
+            if self.read_table(image, module, key, table_rva)?.is_some() {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(key);
+            }
+            rest = rest.wrapping_sub(unknown) & unknown;
+            if rest == 0 {
+                return Ok(found);
+            }
+        }
+    }
+
+    fn recover_module_keys(&self, image: &[u8], modules: &[ModuleScan<'_>]) -> Result<Vec<u32>> {
+        let mut names: Vec<(Vec<u8>, &ModuleScan<'_>)> = Vec::new();
+        for module in modules {
+            if !self
+                .bootstrap_modules
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(module.module))
+            {
+                continue;
+            }
+            for spelling in 0..SPELLINGS {
+                let plain = module_spelling(module.module, spelling);
+                if !names.iter().any(|(known, _)| *known == plain) {
+                    names.push((plain, module));
+                }
+            }
+        }
+        let mut keys: Vec<u32> = Vec::new();
+        for (plain, module) in &names {
+            for (name_rva, window) in image.windows(plain.len()).enumerate() {
+                let Some((known, mask)) = solve_key(window, plain) else {
+                    continue;
+                };
+                for table_rva in find_all(image, &encode_u32(name_rva as u64)?) {
+                    let key = self.get_table_key(image, module, table_rva, known, !mask)?;
+                    if let Some(key) = key.filter(|key| !keys.contains(key)) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        return Ok(keys);
+    }
+
     pub fn recover(&self, image: &[u8]) -> Result<EncodedImports> {
         let mut modules: Vec<ModuleScan<'_>> = Vec::with_capacity(self.module_bases.len());
         for (module, base) in self.module_bases {
-            let exports = self.catalog.exports(module)?;
             if !module.is_ascii() {
                 return Err(error("non ascii import name"));
             }
             modules.push(ModuleScan {
                 module,
                 base: *base,
-                exports,
-                lookup: OnceCell::new(),
+                catalog: self.catalog,
+                ordinals: OnceCell::new(),
             });
         }
+        let module_keys;
+        let keys = if self.string_keys.is_empty() {
+            module_keys = self.recover_module_keys(image, &modules)?;
+            module_keys.as_slice()
+        } else {
+            self.string_keys
+        };
         let mut hits: Vec<Hit> = Vec::new();
-        for (key_index, key) in self.string_keys.iter().enumerate() {
+        for (key_index, key) in keys.iter().enumerate() {
             Self::scan_names(image, key_index, *key, &modules, &mut hits);
         }
         hits.sort();
@@ -315,7 +350,7 @@ impl XorImportDecoder<'_> {
         let mut seen_tables: HashSet<usize> = HashSet::new();
         for hit in hits {
             let module = &modules[hit.module];
-            let string_key = self.string_keys[hit.key];
+            let string_key = keys[hit.key];
             for table_rva in find_all(image, &encode_u32(hit.name_rva as u64)?) {
                 if seen_tables.contains(&table_rva) {
                     continue;

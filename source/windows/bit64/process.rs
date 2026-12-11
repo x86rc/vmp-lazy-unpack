@@ -23,7 +23,7 @@ static LAYOUT: ProcessLayout = ProcessLayout {
     peb_version: 0x118,
 };
 
-struct Bit64Modules;
+pub struct Bit64Modules;
 
 impl ModuleFormat for Bit64Modules {
     fn arch(&self) -> &'static Arch {

@@ -376,30 +376,18 @@ pub fn import_address_metadata(
 }
 
 pub fn console_reconstruction(reconstruction: &Reconstruction) {
-    let count = |wrapper: bool, mnemonic: Mnemonic| {
+    let count = |mnemonic: Mnemonic| {
         reconstruction
             .patches
             .iter()
-            .filter(|patch| patch.is_wrapper() == wrapper && patch.mnemonic == mnemonic)
+            .filter(|patch| patch.is_wrapper() && patch.mnemonic == mnemonic)
             .count()
     };
     console(&format!("{} iat entries", reconstruction.import_count));
     console(&format!(
-        "static calls {} jumps {} loads {} pushes {}",
-        count(false, Mnemonic::Call),
-        count(false, Mnemonic::Jmp),
-        count(false, Mnemonic::Mov),
-        count(false, Mnemonic::Push)
-    ));
-    console(&format!(
-        "wrapper calls {} jumps {}",
-        count(true, Mnemonic::Call),
-        count(true, Mnemonic::Jmp)
-    ));
-    console(&format!(
-        "slots plain {} encoded {}",
-        reconstruction.plain_slot_patches.len(),
-        reconstruction.encoded_slot_patches.len()
+        "{} calls {} jumps",
+        count(Mnemonic::Call),
+        count(Mnemonic::Jmp)
     ));
     console(&format!("{} resolutions", reconstruction.patches.len()));
 }

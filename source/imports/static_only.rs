@@ -54,17 +54,12 @@ pub struct StaticModule {
     imports: Vec<StaticImport>,
 }
 
-pub fn recover_static_imports(
-    mut pe: Pe,
+pub fn find_static_imports(
+    pe: &Pe,
     catalog: &Catalog,
     arch: &'static Arch,
-) -> Result<(Pe, Reconstruction, EncodedImports)> {
-    let base = pe.optional_header.image_base;
-    let keys = recover_keys(&pe.data);
-    if keys.is_empty() {
-        return Err(error("no string key found"));
-    }
-    let mut modules: BTreeSet<&str> = catalog.modules.keys().map(String::as_str).collect();
+) -> Result<EncodedImports> {
+    let mut modules: BTreeSet<&str> = catalog.module_names().collect();
     for name in catalog.api_sets.keys() {
         if catalog.exports(name).is_ok() {
             modules.insert(name);
@@ -80,19 +75,28 @@ pub fn recover_static_imports(
             )
         })
         .collect();
+    let slots = import_slots(pe)?;
+    let bootstrap_modules: BTreeSet<&str> = slots.iter().map(|(_, key)| key.0.as_str()).collect();
+    let keys = recover_keys(&pe.data);
     let decoder = XorImportDecoder {
-        image_base: base,
+        image_base: pe.optional_header.image_base,
         module_bases: &module_bases,
         export_lookup: None,
         catalog,
         string_keys: &keys,
+        bootstrap_modules: &bootstrap_modules,
         arch,
         require_initialized: false,
     };
-    let recovered = decoder.recover(&pe.memory_image()?)?;
-    if recovered.imports.is_empty() {
-        return Err(error("no iat found"));
-    }
+    return decoder.recover(&pe.memory_image()?);
+}
+
+pub fn recover_static_imports(
+    mut pe: Pe,
+    arch: &'static Arch,
+    recovered: &EncodedImports,
+) -> Result<(Pe, Reconstruction)> {
+    let base = pe.optional_header.image_base;
     let bootstrap_iat: Vec<ImportRecord> = import_slots(&pe)?
         .iter()
         .map(|(slot, key)| ImportRecord::from_key(key, slot, None))
@@ -131,7 +135,7 @@ pub fn recover_static_imports(
     };
     let (rebuilt, reconstruction) =
         reconstruct_imports(backend_for(arch), pe, &evidence, &ranges, None)?;
-    return Ok((rebuilt, reconstruction, recovered));
+    return Ok((rebuilt, reconstruction));
 }
 
 pub fn static_import_metadata(

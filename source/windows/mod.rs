@@ -17,7 +17,7 @@ use x86rc_emu::{Engine, Permission};
 
 use crate::arch::Arch;
 use crate::binary::{write_u16, write_u32};
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, ExportRecord};
 use crate::error::{error, Result};
 use crate::guest::write_ptr;
 use crate::imports::{ImportKey, SlotMap, Symbol};
@@ -102,6 +102,7 @@ pub struct Environment {
     pub process_image: ModuleImage,
 }
 
+#[derive(Default)]
 pub struct EmuModules {
     pub module_bases: BTreeMap<String, u64>,
     pub target_labels: HashMap<u64, ImportKey>,
@@ -217,6 +218,17 @@ pub fn collect_imports(pe: &Pe) -> Result<SlotMap<ImportKey>> {
     return Ok(slots);
 }
 
+pub fn add_export_symbols(symbols: &mut BTreeSet<Symbol>, records: &[ExportRecord]) -> Result<()> {
+    for record in records {
+        let ordinal = u16::try_from(record.ordinal).map_err(|_| error("export ordinal invalid"))?;
+        symbols.insert(Symbol::Ordinal(ordinal));
+        if let Some(name) = record.name.as_deref().filter(|name| !name.is_empty()) {
+            symbols.insert(Symbol::Name(name.to_string()));
+        }
+    }
+    return Ok(());
+}
+
 fn collect_module_symbols(
     catalog: &Catalog,
     import_slots: &SlotMap<ImportKey>,
@@ -249,14 +261,7 @@ fn collect_module_symbols(
         .collect();
     ntdll_symbols.extend(mirrored);
     for (module_name, symbols) in &mut modules {
-        for record in catalog.exports(module_name)? {
-            let ordinal =
-                u16::try_from(record.ordinal).map_err(|_| error("export ordinal out of range"))?;
-            symbols.insert(Symbol::Ordinal(ordinal));
-            if let Some(name) = record.name.as_deref().filter(|name| !name.is_empty()) {
-                symbols.insert(Symbol::Name(name.to_string()));
-            }
-        }
+        add_export_symbols(symbols, catalog.exports(module_name)?)?;
     }
     return Ok(modules);
 }
@@ -387,6 +392,34 @@ pub fn build_emu_module_blob<'a>(
     return Ok((blob, stubs));
 }
 
+pub fn map_emu_module<D>(
+    uc: &mut Engine<D>,
+    catalog: &Catalog,
+    format: &dyn ModuleFormat,
+    module_name: &str,
+    symbols: &BTreeSet<Symbol>,
+    module_base: u64,
+    modules: &mut EmuModules,
+) -> Result<()> {
+    let (bytes, stubs) = build_emu_module_blob(catalog, format, module_name, symbols, module_base)?;
+    map_bytes(uc, module_base, &bytes)?;
+    modules
+        .module_bases
+        .insert(module_name.to_string(), module_base);
+    for (symbol, rva) in stubs {
+        let target = module_base + rva;
+        if !modules.target_labels.contains_key(&target) || matches!(symbol, Symbol::Name(_)) {
+            modules
+                .target_labels
+                .insert(target, (module_name.to_string(), symbol.clone()));
+        }
+        modules
+            .export_lookup
+            .insert((module_base, export_key(symbol)), target);
+    }
+    return Ok(());
+}
+
 pub fn map_emu_windows_modules<D>(
     uc: &mut Engine<D>,
     catalog: &Catalog,
@@ -395,37 +428,31 @@ pub fn map_emu_windows_modules<D>(
 ) -> Result<EmuModules> {
     let arch = format.arch();
     let module_symbols = collect_module_symbols(catalog, import_slots)?;
-    let mut module_bases = BTreeMap::new();
-    let mut target_labels: HashMap<u64, ImportKey> = HashMap::new();
-    let mut export_lookup: HashMap<(u64, ExportKey), u64> = HashMap::new();
+    let mut modules = EmuModules::default();
     for (module_index, (module_name, symbols)) in module_symbols.iter().enumerate() {
         let module_base = arch.emu_module_base + module_index as u64 * arch.emu_module_stride;
-        let (bytes, stubs) =
-            build_emu_module_blob(catalog, format, module_name, symbols, module_base)?;
-        map_bytes(uc, module_base, &bytes)?;
-        module_bases.insert(module_name.clone(), module_base);
-        for &(symbol, rva) in &stubs {
-            let target = module_base + rva;
-            if !target_labels.contains_key(&target) || matches!(symbol, Symbol::Name(_)) {
-                target_labels.insert(target, (module_name.clone(), symbol.clone()));
-            }
-            export_lookup.insert((module_base, export_key(symbol)), target);
-        }
+        map_emu_module(
+            uc,
+            catalog,
+            format,
+            module_name,
+            symbols,
+            module_base,
+            &mut modules,
+        )?;
     }
     for (slot, (module_name, symbol)) in import_slots.iter() {
-        let module_base = *module_bases
+        let module_base = *modules
+            .module_bases
             .get(module_name)
             .ok_or_else(|| error(format!("module not mapped {}", module_name)))?;
-        let target = *export_lookup
+        let target = *modules
+            .export_lookup
             .get(&(module_base, export_key(symbol)))
             .ok_or_else(|| error(format!("import not mapped {} {}", module_name, symbol)))?;
         write_ptr(uc, arch, slot, target)?;
     }
-    return Ok(EmuModules {
-        module_bases,
-        target_labels,
-        export_lookup,
-    });
+    return Ok(modules);
 }
 
 fn map_bytes<D>(uc: &mut Engine<D>, base: u64, bytes: &[u8]) -> Result<()> {

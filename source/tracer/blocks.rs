@@ -20,6 +20,7 @@ pub fn is_interesting(uc: &Engine, address: u64) -> bool {
         || address == discovery.entry_address
         || tracer.imports.targets.contains_key(&address)
         || discovery.packed_range(address).is_some()
+        || discovery.loader_exit_range(address).is_some()
         || (discovery.stack_copy_candidates.contains(&address) && is_stack_copy(uc, address));
 }
 
@@ -89,12 +90,13 @@ pub fn on_block(uc: &mut Engine, address: u64) {
 
 fn check_restored_entry(uc: &mut Engine, address: u64) -> bool {
     let tracer = uc.data();
-    let Some((start, end, name)) = tracer.discovery.packed_range(address) else {
+    let loader_exit = tracer.discovery.loader_exit_range(address);
+    let Some((start, end, name)) = tracer.discovery.packed_range(address).or(loader_exit) else {
         return false;
     };
     let observed =
         tracer.unpack.written_pages.contains(&(address / PAGE_SIZE)) || uc.mem_dirty(address);
-    let kind = if observed {
+    let kind = if observed || loader_exit.is_some() {
         EventKind::EmulationReachedUnpackedEntry
     } else {
         EventKind::UnrestoredCodeEntry

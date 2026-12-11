@@ -13,7 +13,7 @@ use crate::guest::{
     write_u32_if_set, write_u64_if_set,
 };
 use crate::report::{hex, to_object, Object};
-use crate::tracer::{heap_allocate, try_heap_allocate, Engine, Platform, Process};
+use crate::tracer::{heap_allocate, load_emu_module, try_heap_allocate, Engine, Platform, Process};
 use crate::windows::bit32::memory::VirtualMemory32;
 use crate::windows::constants::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND,
@@ -122,13 +122,19 @@ fn version_info(uc: &mut Engine, address: u64, ansi: bool, rtl: bool) -> Result<
     return Reply::status(if rtl { 0 } else { 1 });
 }
 
-fn module_handle(uc: &mut Engine, name: u64, wide: bool) -> Result<Reply> {
+fn module_handle(uc: &mut Engine, name: u64, wide: bool, load: bool) -> Result<Reply> {
     let text = if wide {
         read_utf16(uc, name)?
     } else {
         read_ascii(uc, name)?
     };
     let requested = normalize_module_name(&text);
+    let tracer = uc.data();
+    if (load || tracer.catalog.is_local_module(&requested))
+        && !tracer.process.module_bases.contains_key(&requested)
+    {
+        load_emu_module(uc, &requested)?;
+    }
     let result = uc
         .data()
         .process
@@ -1200,14 +1206,12 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "getversionexa" => entry(|uc, _, args| version_info(uc, args[0], true, false), 1),
         "getversionexw" => entry(|uc, _, args| version_info(uc, args[0], false, false), 1),
         "rtlgetversion" => entry(|uc, _, args| version_info(uc, args[0], false, true), 1),
-        "getmodulehandlea" | "loadlibrarya" => {
-            entry(|uc, _, args| module_handle(uc, args[0], false), 1)
-        }
-        "loadlibraryexa" => entry(|uc, _, args| module_handle(uc, args[0], false), 3),
-        "getmodulehandlew" | "loadlibraryw" => {
-            entry(|uc, _, args| module_handle(uc, args[0], true), 1)
-        }
-        "loadlibraryexw" => entry(|uc, _, args| module_handle(uc, args[0], true), 3),
+        "getmodulehandlea" => entry(|uc, _, args| module_handle(uc, args[0], false, false), 1),
+        "loadlibrarya" => entry(|uc, _, args| module_handle(uc, args[0], false, true), 1),
+        "loadlibraryexa" => entry(|uc, _, args| module_handle(uc, args[0], false, true), 3),
+        "getmodulehandlew" => entry(|uc, _, args| module_handle(uc, args[0], true, false), 1),
+        "loadlibraryw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 1),
+        "loadlibraryexw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 3),
         "getmodulefilenamew" => entry(get_module_filename_w, 3),
         "getprocaddress" => entry(get_proc_address, 2),
         "getprocessheap" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 0),

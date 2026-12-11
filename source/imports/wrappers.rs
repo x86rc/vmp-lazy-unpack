@@ -22,7 +22,6 @@ const STACK_POINTER: u64 = STACK + 0x1_8000;
 const CALLER_SIZE: usize = 256;
 const INSTRUCTION_LIMIT: usize = 4000;
 const TIME_LIMIT: Duration = Duration::from_millis(100);
-const CANDIDATE_LIMIT: u64 = 4096;
 const DECODE_WINDOW: u64 = 4096;
 const DECODE_OVERLAP: u64 = 14;
 const FLAGS: [u64; 3] = [0x202, 0x247, 0xA92];
@@ -93,7 +92,6 @@ struct Scan<'a> {
     destinations: Option<&'a Destinations>,
     api_mode: bool,
     patches: Vec<Patch>,
-    candidates: u64,
     branch_targets: BTreeSet<u64>,
 }
 
@@ -408,7 +406,13 @@ impl WrapperOracle {
         });
     }
 
-    fn probe(&mut self, source: u64, prefix_size: usize, seed: u64) -> Result<Option<Accepted>> {
+    fn probe(
+        &mut self,
+        source: u64,
+        call_end: u64,
+        jump_length: u64,
+        seed: u64,
+    ) -> Result<Option<Accepted>> {
         self.uc.context_restore(&self.context);
         let state = self.uc.data_mut();
         state.api = None;
@@ -478,9 +482,9 @@ impl WrapperOracle {
                 guest::read_ptr(&self.uc, self.arch, STACK_POINTER - ptr)?.wrapping_sub(source),
             )
         } else {
-            (Mnemonic::Jmp, prefix_size as u64 + 5)
+            (Mnemonic::Jmp, jump_length)
         };
-        if !matches!(length, 6 | 7) || length < prefix_size as u64 + 5 {
+        if !matches!(length, 6 | 7) || length < call_end {
             return Ok(None);
         }
         let state = self.uc.data();
@@ -501,13 +505,18 @@ impl WrapperOracle {
         }));
     }
 
-    fn resolve(&mut self, source: u64, prefix_size: usize) -> Result<Option<Accepted>> {
-        let Some(first) = self.probe(source, prefix_size, 0)? else {
+    fn resolve(
+        &mut self,
+        source: u64,
+        call_end: u64,
+        jump_length: u64,
+    ) -> Result<Option<Accepted>> {
+        let Some(first) = self.probe(source, call_end, jump_length, 0)? else {
             return Ok(None);
         };
         for seed in 1..FLAGS.len() as u64 {
             if self
-                .probe(source, prefix_size, seed)?
+                .probe(source, call_end, jump_length, seed)?
                 .is_none_or(|accepted| accepted != first)
             {
                 return Ok(None);
@@ -515,6 +524,10 @@ impl WrapperOracle {
         }
         return Ok(Some(first));
     }
+}
+
+fn starts_with_push_or_pop(code: &[u8]) -> bool {
+    return matches!(code, [0x41, 0x50..=0x5F, ..] | [0x50..=0x5F, ..]);
 }
 
 fn prefix_start(previous: Option<(u64, usize, Mnemonic)>, address: u64) -> (u64, usize) {
@@ -536,13 +549,12 @@ impl<'a> Scan<'a> {
         &mut self,
         previous: Option<(u64, usize, Mnemonic)>,
         address: u64,
+        call_size: u64,
     ) -> Result<Option<u64>> {
-        self.candidates += 1;
-        if self.candidates > CANDIDATE_LIMIT {
-            return Ok(None);
-        }
         let (source, prefix) = prefix_start(previous, address);
-        let Some(accepted) = self.oracle.resolve(source, prefix)? else {
+        let call_end = prefix as u64 + call_size;
+        let jump_length = call_end + u64::from(prefix == 0);
+        let Some(accepted) = self.oracle.resolve(source, call_end, jump_length)? else {
             return Ok(None);
         };
         let length = accepted.length;
@@ -579,6 +591,7 @@ impl<'a> Scan<'a> {
         let start = u64::from(section.virtual_address);
         let end = start + u64::from(section.virtual_size.min(section.size_of_raw_data));
         let image = self.image;
+        let (section_start, section_end) = virtual_range(self.base, section);
         let mut offset = start;
         let mut decoded_end = start;
         let mut previous = None;
@@ -604,17 +617,25 @@ impl<'a> Scan<'a> {
             if let Some(branch) = decoded.as_ref().and_then(branch_target) {
                 self.branch_targets.insert(branch);
             }
-            let is_target = x86::branch_at(image, self.base, offset as usize)
+            let rex = self.arch.bits == 64 && image.get(offset as usize) == Some(&bit64::REX_W);
+            let call = x86::branch_at(image, self.base, offset as usize + usize::from(rex))
                 .filter(|branch| branch.kind == BranchKind::Call)
-                .is_some_and(|branch| {
-                    target_ranges
-                        .iter()
-                        .any(|&(left, right)| left <= branch.target && branch.target < right)
+                .filter(|branch| {
+                    let target = branch.target;
+                    let stub_in_section = section_start <= target
+                        && target < section_end
+                        && starts_with_push_or_pop(clamped_slice(image, target - self.base, 2));
+                    stub_in_section
+                        || target_ranges
+                            .iter()
+                            .any(|&(left, right)| left <= target && target < right)
                 });
-            let resume = if is_target {
-                self.resolve_candidate(previous, address)?
-            } else {
-                None
+            let resume = match call {
+                Some(call) => {
+                    let call_size = call.length as u64 + u64::from(rex);
+                    self.resolve_candidate(previous, address, call_size)?
+                }
+                None => None,
             };
             if let Some(resume) = resume {
                 offset = resume;
@@ -717,7 +738,6 @@ pub fn resolve_import_wrappers(
         destinations,
         api_mode: api_targets.is_some(),
         patches: Vec::new(),
-        candidates: 0,
         branch_targets: BTreeSet::new(),
     };
     for (index, section) in sections.iter().enumerate() {

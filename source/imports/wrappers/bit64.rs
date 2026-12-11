@@ -5,7 +5,7 @@ use crate::imports::Patch;
 
 use super::{transfer_opcode, Profile};
 
-const REX_W: u8 = 0x48;
+pub(super) const REX_W: u8 = 0x48;
 const LONG_LENGTH: usize = 7;
 
 pub static PROFILE: Profile = Profile {
