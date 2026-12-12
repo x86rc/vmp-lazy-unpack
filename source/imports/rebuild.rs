@@ -444,18 +444,19 @@ pub fn reconstruct_imports(
         thunks.insert(key.clone(), address);
     }
     let mut redirects: HashMap<u64, Redirect<'_>> = HashMap::new();
-    for (slot, entry) in selected.iter() {
-        let destination = destination_of(&entry.key)?;
-        if base + slot == destination {
-            continue;
+    let direct_slots = encoded
+        .iter()
+        .filter(|(_, entry)| entry.record.key == 0)
+        .map(|(slot, entry)| (slot, &entry.key));
+    for (slot, key) in selected
+        .iter()
+        .map(|(slot, entry)| (slot, &entry.key))
+        .chain(direct_slots)
+    {
+        let destination = destination_of(key)?;
+        if base + slot != destination {
+            redirects.insert(base + slot, Redirect { destination, key });
         }
-        redirects.insert(
-            base + slot,
-            Redirect {
-                destination,
-                record: &entry.record,
-            },
-        );
     }
     let mut patches = if redirects.is_empty() {
         Vec::new()
@@ -722,8 +723,9 @@ fn scan_import_references(
                 new_bytes: (backend.encode_reference)(&instruction, redirect.destination)?
                     .to_vec(),
                 kind: PatchKind::Reference,
-                module: redirect.record.module.clone(),
-                symbol: redirect.record.symbol.clone(),
+                module: redirect.key.0.clone(),
+                symbol: redirect.key.1.clone(),
+                loaded_register: None,
             };
             match positions.get(&patch_file_offset) {
                 Some(&index) if patches[index] != patch => {

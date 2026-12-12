@@ -154,6 +154,7 @@ pub struct Patch {
     pub kind: PatchKind,
     pub module: String,
     pub symbol: Symbol,
+    pub loaded_register: Option<u8>,
 }
 
 impl Patch {
@@ -250,7 +251,7 @@ impl<V> Default for SlotMap<V> {
 
 pub struct Redirect<'a> {
     pub destination: u64,
-    pub record: &'a ImportRecord,
+    pub key: &'a ImportKey,
 }
 
 pub struct Backend {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Instruction, Mnemonic, Register};
 use x86rc_emu::{Access, Context, Engine, MemoryHook, Permission};
 
 use crate::arch::{for_pe, Arch, BIT32, XMM};
@@ -22,12 +22,14 @@ const STACK_POINTER: u64 = STACK + 0x1_8000;
 const CALLER_SIZE: usize = 256;
 const INSTRUCTION_LIMIT: usize = 4000;
 const TIME_LIMIT: Duration = Duration::from_millis(100);
+const LONGEST_SITE: u64 = 7;
 const DECODE_WINDOW: u64 = 4096;
 const DECODE_OVERLAP: u64 = 14;
 const FLAGS: [u64; 3] = [0x202, 0x247, 0xA92];
 
 struct Profile {
     scratch: &'static [x86rc_emu::Register],
+    encoding_order: &'static [x86rc_emu::Register],
     xmm_count: usize,
     retarget: fn(&Patch, u64) -> Result<Option<Vec<u8>>>,
 }
@@ -40,7 +42,7 @@ pub struct WrapperRecord {
     pub emu_address: u64,
 }
 
-fn transfer_opcode(mnemonic: Mnemonic) -> [u8; 2] {
+fn indirect_opcode(mnemonic: Mnemonic) -> [u8; 2] {
     return if mnemonic == Mnemonic::Call {
         [0xFF, 0x15]
     } else {
@@ -57,10 +59,19 @@ struct State {
     verdicts: HashMap<u64, bool>,
     mapped_size: u64,
     api: Option<u64>,
+    resume: (u64, u64),
+    resumed: Option<u64>,
     deadline: Instant,
     trace: Vec<u64>,
     reads: Vec<(u64, usize)>,
     used: HashSet<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StubKind {
+    Call,
+    Jump,
+    Load { register: u8 },
 }
 
 #[derive(PartialEq)]
@@ -69,7 +80,7 @@ struct Accepted {
     record: usize,
     trace: Vec<u64>,
     reads: Vec<(u64, usize)>,
-    transfer: Mnemonic,
+    stub: StubKind,
 }
 
 struct WrapperOracle {
@@ -92,7 +103,6 @@ struct Scan<'a> {
     destinations: Option<&'a Destinations>,
     api_mode: bool,
     patches: Vec<Patch>,
-    branch_targets: BTreeSet<u64>,
 }
 
 fn profile_of(arch: &Arch) -> &'static Profile {
@@ -115,23 +125,6 @@ fn prefixed(instruction: &Instruction) -> bool {
         || (instruction.has_repe_prefix() && mnemonic == Mnemonic::Ret)
         || (matches!(mnemonic, Mnemonic::Call | Mnemonic::Jmp)
             && (instruction.segment_prefix() == Register::DS || x86::is_far_branch(instruction)));
-}
-
-fn branch_target(instruction: &Instruction) -> Option<u64> {
-    let mnemonic = instruction.mnemonic();
-    if !(x86::is_jump(mnemonic) || mnemonic == Mnemonic::Call)
-        || !x86::is_branch(instruction, 0)
-        || prefixed(instruction)
-    {
-        return None;
-    }
-    let target = instruction.near_branch_target();
-    if instruction.op0_kind() != OpKind::NearBranch16 {
-        return Some(target);
-    }
-    let next = instruction.next_ip();
-    let displacement = x86::signed(target.wrapping_sub(next), 16);
-    return Some(next.wrapping_add_signed(displacement) & BIT32.mask);
 }
 
 const SUPPORTED: [Mnemonic; 95] = [
@@ -261,6 +254,10 @@ fn on_code(uc: &mut Engine<State>, address: u64, size: u32) {
         state.api = Some(address);
         return stop(uc);
     }
+    if state.resume.0 <= address && address <= state.resume.1 {
+        state.resumed = Some(address);
+        return stop(uc);
+    }
     if !state
         .code_ranges
         .iter()
@@ -291,7 +288,7 @@ fn on_write(
     size: usize,
     _value: i64,
 ) -> x86rc_emu::Result<bool> {
-    if address < STACK || address + size as u64 > STACK_POINTER {
+    if address < STACK || address + size as u64 > STACK_POINTER + uc.data().arch.ptr {
         stop(uc);
     }
     return Ok(true);
@@ -374,6 +371,8 @@ impl WrapperOracle {
             verdicts: HashMap::new(),
             mapped_size: image_size + STACK_SIZE + pages.len() as u64 * PAGE_SIZE,
             api: None,
+            resume: (0, 0),
+            resumed: None,
             deadline: Instant::now(),
             trace: Vec::new(),
             reads: Vec::new(),
@@ -406,6 +405,35 @@ impl WrapperOracle {
         });
     }
 
+    fn registers_untainted(&self, value: &dyn Fn(usize) -> u64) -> Result<bool> {
+        for (index, &register) in self.registers.iter().enumerate() {
+            if !self.profile.scratch.contains(&register)
+                && self.uc.reg_read(register)? != value(index)
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    fn reg_import_load(&self, value: &dyn Fn(usize) -> u64) -> Result<Option<(u8, u64)>> {
+        let mut loaded = None;
+        for (index, &register) in self.registers.iter().enumerate() {
+            let current = self.uc.reg_read(register)?;
+            if current == value(index) {
+                continue;
+            }
+            let order = self.profile.encoding_order;
+            let code = order.iter().position(|known| *known == register);
+            let single_import = loaded.is_none() && self.uc.data().apis.contains_key(&current);
+            let Some(code) = code.filter(|_| single_import) else {
+                return Ok(None);
+            };
+            loaded = Some((code as u8, current));
+        }
+        return Ok(loaded);
+    }
+
     fn probe(
         &mut self,
         source: u64,
@@ -416,6 +444,8 @@ impl WrapperOracle {
         self.uc.context_restore(&self.context);
         let state = self.uc.data_mut();
         state.api = None;
+        state.resume = (source + call_end, source + LONGEST_SITE);
+        state.resumed = None;
         state.trace.clear();
         state.reads.clear();
         state.used.clear();
@@ -450,16 +480,17 @@ impl WrapperOracle {
         if outcome.is_err() {
             return Ok(None);
         }
-        let Some(api) = self.uc.data().api else {
-            return Ok(None);
-        };
-        for (index, &register) in registers.iter().enumerate() {
-            if !self.profile.scratch.contains(&register)
-                && self.uc.reg_read(register)? != value(index)
-            {
-                return Ok(None);
+        let state = self.uc.data();
+        let (api, load) = match (state.api, state.resumed) {
+            (Some(api), _) if self.registers_untainted(&value)? => (api, None),
+            (None, Some(resumed)) => {
+                let Some((register, api)) = self.reg_import_load(&value)? else {
+                    return Ok(None);
+                };
+                (api, Some((register, resumed)))
             }
-        }
+            _ => return Ok(None),
+        };
         for (index, &register) in xmms.iter().enumerate() {
             let expected = u128::from(value(registers.len() + index)).to_le_bytes();
             if *self.uc.reg_read_long(register)? != expected {
@@ -476,13 +507,16 @@ impl WrapperOracle {
         {
             return Ok(None);
         }
-        let (transfer, length) = if stack == STACK_POINTER - ptr {
-            (
-                Mnemonic::Call,
+        let (stub, length) = match load {
+            Some((register, resumed)) if stack == STACK_POINTER => {
+                (StubKind::Load { register }, resumed - source)
+            }
+            Some(_) => return Ok(None),
+            None if stack == STACK_POINTER => (StubKind::Jump, jump_length),
+            None => (
+                StubKind::Call,
                 guest::read_ptr(&self.uc, self.arch, STACK_POINTER - ptr)?.wrapping_sub(source),
-            )
-        } else {
-            (Mnemonic::Jmp, jump_length)
+            ),
         };
         if !matches!(length, 6 | 7) || length < call_end {
             return Ok(None);
@@ -501,7 +535,7 @@ impl WrapperOracle {
             record,
             trace: std::mem::take(&mut state.trace),
             reads: std::mem::take(&mut state.reads),
-            transfer,
+            stub,
         }));
     }
 
@@ -533,7 +567,7 @@ fn starts_with_push_or_pop(code: &[u8]) -> bool {
 fn prefix_start(previous: Option<(u64, usize, Mnemonic)>, address: u64) -> (u64, usize) {
     if let Some((previous_address, previous_size, mnemonic)) = previous {
         let joins = match mnemonic {
-            Mnemonic::Push | Mnemonic::Nop => previous_size <= 2,
+            Mnemonic::Push | Mnemonic::Pop | Mnemonic::Nop => previous_size <= 2,
             Mnemonic::Pushfq => true,
             _ => false,
         };
@@ -551,19 +585,29 @@ impl<'a> Scan<'a> {
         address: u64,
         call_size: u64,
     ) -> Result<Option<u64>> {
-        let (source, prefix) = prefix_start(previous, address);
+        let (mut source, prefix) = prefix_start(previous, address);
         let call_end = prefix as u64 + call_size;
         let jump_length = call_end + u64::from(prefix == 0);
-        let Some(accepted) = self.oracle.resolve(source, call_end, jump_length)? else {
+        let mut accepted = self.oracle.resolve(source, call_end, jump_length)?;
+        if accepted.is_none() && prefix != 0 {
+            source = address;
+            accepted = self.oracle.resolve(source, call_size, call_size + 1)?;
+        }
+        let Some(accepted) = accepted else {
             return Ok(None);
         };
         let length = accepted.length;
         let rva = source - self.base;
         let record = &self.oracle.records[accepted.record];
+        let (mnemonic, loaded_register) = match accepted.stub {
+            StubKind::Call => (Mnemonic::Call, None),
+            StubKind::Jump => (Mnemonic::Jmp, None),
+            StubKind::Load { register } => (Mnemonic::Mov, Some(register)),
+        };
         let mut patch = Patch {
             instruction_va: source,
             instruction_size: length,
-            mnemonic: accepted.transfer,
+            mnemonic,
             patch_file_offset: self.pe.file_offset(rva, length as u64)?,
             old_bytes: clamped_slice(self.image, rva, length as u64).to_vec(),
             new_bytes: Vec::new(),
@@ -576,6 +620,7 @@ impl<'a> Scan<'a> {
             },
             module: record.module.clone(),
             symbol: record.symbol.clone(),
+            loaded_register,
         };
         if let Some(destinations) = self.destinations {
             let Some(retargeted) = retarget_wrapper_patch(&patch, destinations, self.arch)? else {
@@ -614,9 +659,6 @@ impl<'a> Scan<'a> {
             let mnemonic = decoded
                 .as_ref()
                 .map_or(Mnemonic::INVALID, Instruction::mnemonic);
-            if let Some(branch) = decoded.as_ref().and_then(branch_target) {
-                self.branch_targets.insert(branch);
-            }
             let rex = self.arch.bits == 64 && image.get(offset as usize) == Some(&bit64::REX_W);
             let call = x86::branch_at(image, self.base, offset as usize + usize::from(rex))
                 .filter(|branch| branch.kind == BranchKind::Call)
@@ -647,18 +689,6 @@ impl<'a> Scan<'a> {
             offset += size as u64;
         }
         return Ok(());
-    }
-
-    fn finish(mut self) -> Vec<Patch> {
-        let branch_targets = &self.branch_targets;
-        self.patches.retain(|patch| {
-            let end = patch.instruction_va + patch.instruction_size as u64;
-            return branch_targets
-                .range(patch.instruction_va + 1..end)
-                .next()
-                .is_none();
-        });
-        return self.patches;
     }
 }
 
@@ -738,7 +768,6 @@ pub fn resolve_import_wrappers(
         destinations,
         api_mode: api_targets.is_some(),
         patches: Vec::new(),
-        branch_targets: BTreeSet::new(),
     };
     for (index, section) in sections.iter().enumerate() {
         if wrapper_section == Some(index) {
@@ -754,5 +783,5 @@ pub fn resolve_import_wrappers(
             .collect();
         scan.scan_section(section, &target_ranges)?;
     }
-    return Ok(scan.finish());
+    return Ok(scan.patches);
 }
