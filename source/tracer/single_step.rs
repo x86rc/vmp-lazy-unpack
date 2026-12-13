@@ -66,6 +66,7 @@ pub fn install_common(uc: &mut Engine, handles: &mut Vec<HookId>) {
             Ok(traps::on_cpuid(uc))
         }),
     );
+    handles.push(uc.add_unsupported_hook(traps::on_unsupported));
 }
 
 pub fn finish(

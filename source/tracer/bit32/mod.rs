@@ -86,6 +86,10 @@ pub fn on_interrupt(uc: &mut Engine, number: u32) {
         return;
     }
     let address = read_register(uc, Register::Eip).wrapping_sub(2);
+    if state(uc.data_mut()).wow64 && read_register(uc, Register::Cs) != WOW64_CODE_SELECTOR {
+        trap_flag::illegal_instruction(uc, address);
+        return;
+    }
     let base = read_register(uc, Register::Edx);
     handle_syscall(uc, &BIT32, None, Some(address), Some(base), Some("int2e"));
 }

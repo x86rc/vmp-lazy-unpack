@@ -16,7 +16,7 @@ use crate::tracer::{
     add_event, map_step_area, read_register, restore_context, write_exception_record, Engine,
     Platform,
 };
-use crate::windows::constants::{STATUS_SINGLE_STEP, STATUS_UNWIND};
+use crate::windows::constants::{STATUS_ILLEGAL_INSTRUCTION, STATUS_SINGLE_STEP, STATUS_UNWIND};
 
 const CONTEXT_REGISTERS: [(&str, Register, usize); 22] = [
     ("edi", Register::Edi, 0x9C),
@@ -139,18 +139,32 @@ pub fn interrupt(uc: &mut Engine, number: u32) {
     let Some((ip, _)) = single_step_trap(uc, number, active) else {
         return;
     };
-    if let Err(failure) = start(uc, ip) {
+    if let Err(failure) = start(uc, ip, STATUS_SINGLE_STEP) {
         unsupported(uc, failure.0);
     }
 }
 
-fn start(uc: &mut Engine, ip: u64) -> Result<()> {
+pub fn illegal_instruction(uc: &mut Engine, ip: u64) {
+    if flag(uc).active {
+        unsupported(uc, "nested 32 bit exception".to_string());
+        return;
+    }
+    let outcome = uc
+        .reg_write(Register::Eip, ip)
+        .map_err(Into::into)
+        .and_then(|_| start(uc, ip, STATUS_ILLEGAL_INSTRUCTION));
+    if let Err(failure) = outcome {
+        unsupported(uc, failure.0);
+    }
+}
+
+fn start(uc: &mut Engine, ip: u64, code: u64) -> Result<()> {
     release_monitor(uc);
     map_step_area(uc, Permission::ALL)?;
     let sp = uc.reg_read(Register::Esp)?;
     let saved = uc.context_save();
     let original = save_context(uc, AREA_CONTEXT)?;
-    write_exception_record(uc, AREA_RECORD, STATUS_SINGLE_STEP, ip)?;
+    write_exception_record(uc, AREA_RECORD, code, ip)?;
     guest::write_u32(uc, AREA_DISPATCHER, 0)?;
     let frame = guest::read_u32(uc, BIT32.teb_base)?;
     let monitor = uc.add_block_hook(1, 0, |uc: &mut Engine, address, _| {

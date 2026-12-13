@@ -166,6 +166,7 @@ fn map_synthetic_process_state<D>(
     module_bases: &BTreeMap<String, u64>,
     process_image: Option<ModuleImage>,
     version: &WindowsVersion,
+    wow64: bool,
     prepare: impl FnOnce(&mut Engine<D>, u64) -> Result<()>,
 ) -> Result<(ModuleImage, u64)> {
     let (teb, peb) = (arch.teb_base, arch.peb_base);
@@ -191,10 +192,12 @@ fn map_synthetic_process_state<D>(
 
     let os = peb + layout.peb_version;
     let kuser = KUSER_SHARED_DATA_BASE;
+    let native_arch = if arch.bits == 64 || wow64 { 9 } else { 0 };
     let fields = [
         (kuser + 0x260, build, 4),
         (kuser + 0x264, u64::from(version.product_type), 4),
         (kuser + 0x268, 1, 1),
+        (kuser + 0x26A, native_arch, 2),
         (kuser + 0x26C, major, 4),
         (kuser + 0x270, minor, 4),
         (os, major, 4),
@@ -259,6 +262,7 @@ pub fn setup_process<D>(
         &modules.module_bases,
         sample,
         &input.catalog.windows,
+        wow64,
         prepare,
     )?;
     for (_, register) in arch.gpr {

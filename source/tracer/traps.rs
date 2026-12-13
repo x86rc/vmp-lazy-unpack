@@ -1,14 +1,15 @@
+use iced_x86::{Code, Decoder, DecoderOptions};
 use serde_json::{json, Value};
-use x86rc_emu::{Access, Register};
+use x86rc_emu::{Access, Error as EmuError, Register};
 
 use crate::api::{emulate_import, Call};
 use crate::arch::Arch;
 use crate::error::Result;
 use crate::report::{bytes_value, hex, to_object, EventKind, Object};
 use crate::tracer::{
-    add_event, fail, ip, merge, read_register, register_state, stop, stop_event, Engine,
+    add_event, fail, ip, merge, read_register, register_state, stop, stop_event, Engine, Platform,
 };
-use crate::x86::TRAP_FLAG;
+use crate::x86::{TRAP_FLAG, WOW64_CODE_SELECTOR};
 
 fn handle_cpuid(uc: &Engine, leaf: u32, subleaf: u32) -> Option<[u32; 4]> {
     if leaf == 1 {
@@ -190,4 +191,71 @@ pub fn handle_syscall(
     }
     fail(uc, written);
     return Some(result);
+}
+
+pub fn on_unsupported(uc: &mut Engine, address: u64, size: u32) -> std::result::Result<bool, EmuError> {
+    let bits = match &uc.data().platform {
+        Platform::Bit64(_) => 64,
+        Platform::Bit32(state)
+            if state.wow64 && uc.reg_read(Register::Cs)? == WOW64_CODE_SELECTOR =>
+        {
+            64
+        }
+        Platform::Bit32(_) => 32,
+    };
+    let bytes = uc.mem_read_as_vec(address, size as usize)?;
+    let instruction = Decoder::with_ip(bits, &bytes, address, DecoderOptions::NONE).decode();
+    let (sp_reg, sp_mask) = if bits == 64 {
+        (Register::Rsp, u64::MAX)
+    } else {
+        (Register::Esp, 0xFFFF_FFFF)
+    };
+    let push_seg = match instruction.code() {
+        Code::Pushw_CS => Some((Register::Cs, 2)),
+        Code::Pushw_SS => Some((Register::Ss, 2)),
+        Code::Pushw_DS => Some((Register::Ds, 2)),
+        Code::Pushw_ES => Some((Register::Es, 2)),
+        Code::Pushw_FS => Some((Register::Fs, 2)),
+        Code::Pushw_GS => Some((Register::Gs, 2)),
+        Code::Pushd_CS => Some((Register::Cs, 4)),
+        Code::Pushd_SS => Some((Register::Ss, 4)),
+        Code::Pushd_DS => Some((Register::Ds, 4)),
+        Code::Pushd_ES => Some((Register::Es, 4)),
+        Code::Pushd_FS => Some((Register::Fs, 4)),
+        Code::Pushd_GS => Some((Register::Gs, 4)),
+        Code::Pushq_FS => Some((Register::Fs, 8)),
+        Code::Pushq_GS => Some((Register::Gs, 8)),
+        _ => None,
+    };
+    if let Some((segment, width)) = push_seg {
+        let selector = uc.reg_read(segment)? & 0xFFFF;
+        let new_sp = uc.reg_read(sp_reg)?.wrapping_sub(width) & sp_mask;
+        uc.mem_write(new_sp, &selector.to_le_bytes()[..width as usize])?;
+        uc.reg_write(sp_reg, new_sp)?;
+        return Ok(true);
+    }
+    let pop_seg = match instruction.code() {
+        Code::Popw_SS => Some((Register::Ss, 2)),
+        Code::Popw_DS => Some((Register::Ds, 2)),
+        Code::Popw_ES => Some((Register::Es, 2)),
+        Code::Popw_FS => Some((Register::Fs, 2)),
+        Code::Popw_GS => Some((Register::Gs, 2)),
+        Code::Popd_SS => Some((Register::Ss, 4)),
+        Code::Popd_DS => Some((Register::Ds, 4)),
+        Code::Popd_ES => Some((Register::Es, 4)),
+        Code::Popd_FS => Some((Register::Fs, 4)),
+        Code::Popd_GS => Some((Register::Gs, 4)),
+        Code::Popq_FS => Some((Register::Fs, 8)),
+        Code::Popq_GS => Some((Register::Gs, 8)),
+        _ => None,
+    };
+    if let Some((segment, width)) = pop_seg {
+        let sp = uc.reg_read(sp_reg)? & sp_mask;
+        let mut raw = [0u8; 2];
+        uc.mem_read(sp, &mut raw)?;
+        uc.reg_write(segment, u64::from(u16::from_le_bytes(raw)))?;
+        uc.reg_write(sp_reg, sp.wrapping_add(width) & sp_mask)?;
+        return Ok(true);
+    }
+    return Ok(false);
 }

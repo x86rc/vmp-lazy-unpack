@@ -237,15 +237,31 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
     }
     if let Platform::Bit32(_) = tracer.platform {
         let bootstrap_keys: HashSet<ImportKey> = bootstrap.iter().map(ImportRecord::key).collect();
+        let candidates: HashSet<u64> = recovered.iter().map(|record| record.slot_rva).collect();
         for scanned in std::mem::take(&mut recovered) {
             let slot_va = image_base + scanned.slot_rva;
+            // A lone stub-address-shaped dword inside restored code or data is almost always a
+            // coincidence, real import tables are contiguous runs of slots.
+            let contiguous = candidates.contains(&(scanned.slot_rva + arch.ptr))
+                || scanned
+                    .slot_rva
+                    .checked_sub(arch.ptr)
+                    .is_some_and(|previous| candidates.contains(&previous))
+                || tracer
+                    .unpack
+                    .resolved_import_writes
+                    .keys()
+                    .any(|written| {
+                        written.abs_diff(slot_va) == arch.ptr
+                    });
             if bootstrap_keys.contains(&scanned.key()) {
                 recovered.push(scanned);
-            } else if tracer
-                .discovery
-                .packed_ranges
-                .iter()
-                .any(|(start, end, _)| *start <= slot_va && slot_va + arch.ptr <= *end)
+            } else if contiguous
+                && tracer
+                    .discovery
+                    .packed_ranges
+                    .iter()
+                    .any(|(start, end, _)| *start <= slot_va && slot_va + arch.ptr <= *end)
             {
                 resolved.push(scanned);
             }
@@ -428,6 +444,12 @@ fn start(
         .process
         .files
         .add_file(windows::NTDLL, Rc::clone(&catalog.ntdll_bytes));
+    if let Some(ntdll64) = &catalog.wow64_ntdll_bytes {
+        tracer
+            .process
+            .files
+            .add_file(windows::NTDLL64, Rc::clone(ntdll64));
+    }
     let syscalls = catalog
         .syscall_catalog()?
         .into_iter()

@@ -50,6 +50,7 @@ pub struct Catalog {
     local_modules: BTreeMap<String, LocalModule>,
     pub api_sets: BTreeMap<String, String>,
     pub ntdll_bytes: Rc<Vec<u8>>,
+    pub wow64_ntdll_bytes: Option<Rc<Vec<u8>>>,
     machine: u16,
     declared_wow64: Option<bool>,
 }
@@ -387,6 +388,7 @@ fn capture(output: &Path, arch: &'static Arch) -> Result<()> {
         local_modules: BTreeMap::new(),
         api_sets: system.api_sets,
         ntdll_bytes,
+        wow64_ntdll_bytes: None,
         machine: arch.machine,
         declared_wow64,
     };
@@ -479,6 +481,9 @@ impl Catalog {
             .map(|(name, module)| (name, module.exports))
             .collect::<BTreeMap<_, _>>();
         let ntdll_bytes = Rc::new(fs::read(directory.join(ntdll_name(arch)))?);
+        let wow64_ntdll_bytes = (arch.bits == 32)
+            .then(|| fs::read(directory.join(NTDLL)).ok().map(Rc::new))
+            .flatten();
         override_ntdll_syscalls(&mut modules, &ntdll_bytes, arch)?;
         let machine = match document
             .machine
@@ -504,6 +509,7 @@ impl Catalog {
             local_modules: BTreeMap::new(),
             api_sets: document.api_sets,
             ntdll_bytes,
+            wow64_ntdll_bytes,
             machine,
             declared_wow64: document.wow64,
         });

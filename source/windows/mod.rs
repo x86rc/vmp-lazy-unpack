@@ -31,6 +31,7 @@ pub const STUBS_RVA: u64 = 0x40000;
 pub const STUB_SIZE: u64 = 0x10;
 pub const HOST_PATH: &str = "C:\\host.exe";
 pub const NTDLL: &str = "ntdll.dll";
+pub const NTDLL64: &str = "ntdll64.dll";
 
 const EXPORT_RVA: u64 = 0x1000;
 const FUNCTIONS_RVA: u64 = 0x1100;

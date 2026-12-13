@@ -26,7 +26,7 @@ use crate::windows::constants::{
 use crate::windows::files::Handle;
 use crate::windows::{
     basename, normalize_module_name, round_down, round_up, system32_path, ExportKey, NTDLL,
-    PAGE_SIZE, REGION_ALIGNMENT,
+    NTDLL64, PAGE_SIZE, REGION_ALIGNMENT,
 };
 
 pub const FIRM_PROVIDER: u64 = 0x4649_524D;
@@ -353,6 +353,13 @@ fn process_information_blob(uc: &Engine, call: &Call, class: u64) -> Option<Vec<
         }
         12 if call.arch.bits == 32 => Some(vec![0; 4]),
         21 => Some(process.process_affinity_mask.to_le_bytes()[..ptr as usize].to_vec()),
+        26 => {
+            let mut info = vec![0u8; ptr as usize];
+            if is_wow64(uc) {
+                put_ptr(call, &mut info, 0, uc.data().arch.peb_base);
+            }
+            Some(info)
+        }
         7 | 30 => Some(vec![0; ptr as usize]),
         31 => Some(vec![1, 0, 0, 0]),
         _ => None,
@@ -881,13 +888,19 @@ pub fn nt_open_section(uc: &mut Engine, call: &Call, args: Arguments) -> Result<
         return Err(error("invalid utf 16 section name"));
     };
     let details = to_object(json!({ "requested_section": requested }));
-    if requested.to_lowercase() != r"\knowndlls\ntdll.dll" {
-        return Reply::value(STATUS_ACCESS_DENIED, details);
-    }
+    let lowered = requested.to_lowercase();
+    let target = match lowered.as_str() {
+        r"\knowndlls\ntdll.dll" if is_wow64(uc) && uc.data().process.files.has_file(NTDLL64) => {
+            NTDLL64
+        }
+        r"\knowndlls\ntdll.dll" => NTDLL,
+        r"\knowndlls32\ntdll.dll" if is_wow64(uc) => NTDLL,
+        _ => return Reply::value(STATUS_ACCESS_DENIED, details),
+    };
     if !writable_range(uc, output, call.arch.ptr) {
         return Reply::value(STATUS_ACCESS_VIOLATION, details);
     }
-    let Some(handle) = uc.data_mut().process.files.image_section(NTDLL)? else {
+    let Some(handle) = uc.data_mut().process.files.image_section(target)? else {
         return Reply::value(STATUS_OBJECT_NAME_NOT_FOUND, details);
     };
     write_ptr_if_set(uc, call.arch, output, handle)?;
