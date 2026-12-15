@@ -72,7 +72,7 @@ pub struct KnownExports {
     pub fast_call: Option<u64>,
     pub fast_return: Option<u64>,
     pub wow64_transition: Option<u64>,
-    pub rtl_unwind: Option<u64>,
+    pub rtl_unwind: HashSet<u64>,
     pub rtl_unwind_ex: HashSet<u64>,
 }
 
@@ -89,17 +89,19 @@ impl KnownExports {
                     .copied()
             })
         };
-        let unwind_ex = ExportKey::Name("rtlunwindex".to_string());
+        let in_any_module = |name: &str| {
+            export_lookup
+                .iter()
+                .filter(|((_, key), _)| matches!(key, ExportKey::Name(export) if export == name))
+                .map(|(_, address)| *address)
+                .collect()
+        };
         return KnownExports {
             fast_call: find("kifastsystemcall"),
             fast_return: find("kifastsystemcallret"),
             wow64_transition: find("wow64transition"),
-            rtl_unwind: find("rtlunwind"),
-            rtl_unwind_ex: export_lookup
-                .iter()
-                .filter(|((_, key), _)| *key == unwind_ex)
-                .map(|(_, address)| *address)
-                .collect(),
+            rtl_unwind: in_any_module("rtlunwind"),
+            rtl_unwind_ex: in_any_module("rtlunwindex"),
         };
     }
 }

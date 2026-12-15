@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -569,6 +569,37 @@ impl Catalog {
             .iter()
             .any(|record| record.name.as_deref() == Some("Wow64Transition"));
         return Ok(self.declared_wow64.unwrap_or(transition));
+    }
+
+    pub fn stub_indexes(
+        &self,
+        module_name: &str,
+        used: &BTreeSet<u64>,
+    ) -> Result<BTreeMap<u64, u64>> {
+        if module_name != NTDLL {
+            return Ok(used.iter().map(|&index| (index, index)).collect());
+        }
+        let addresses: HashMap<u64, u32> = Pe::load(Rc::clone(&self.ntdll_bytes))?
+            .exports()?
+            .into_iter()
+            .filter_map(|export| Some((export.ordinal.checked_sub(1)?, export.address)))
+            .collect();
+        let by_index = used
+            .iter()
+            .map(|&index| {
+                let address = addresses
+                    .get(&index)
+                    .ok_or_else(|| error(format!("ntdll export index {} missing", index)))?;
+                return Ok((index, *address));
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut ranks: Vec<u32> = by_index.iter().map(|&(_, address)| address).collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        return Ok(by_index
+            .into_iter()
+            .map(|(index, address)| (index, ranks.partition_point(|&rank| rank < address) as u64))
+            .collect());
     }
 
     pub fn exports(&self, name: &str) -> Result<&[ExportRecord]> {

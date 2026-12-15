@@ -16,12 +16,12 @@ use crate::report::{hex, to_object, Object};
 use crate::tracer::{heap_allocate, load_emu_module, try_heap_allocate, Engine, Platform, Process};
 use crate::windows::bit32::memory::VirtualMemory32;
 use crate::windows::constants::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND,
-    ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED,
-    MEM_PRIVATE, PROCESS_ID, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
-    STATUS_DATATYPE_MISALIGNMENT, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_ADDRESS,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_NOT_SET, THREAD_ID,
+    ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_MOD_NOT_FOUND, ERROR_NOACCESS, ERROR_NOT_ENOUGH_MEMORY, MEM_COMMIT, MEM_FREE, MEM_IMAGE,
+    MEM_MAPPED, MEM_PRIVATE, PROCESS_ID, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
+    STATUS_BUFFER_TOO_SMALL, STATUS_DATATYPE_MISALIGNMENT, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_ADDRESS, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PORT_NOT_SET, THREAD_ID,
 };
 use crate::windows::files::Handle;
 use crate::windows::{
@@ -613,6 +613,15 @@ pub fn nt_query_virtual_memory(uc: &mut Engine, call: &Call, args: Arguments) ->
         query_mapped_filename(uc, call, query)?
     };
     return Reply::value(result, details);
+}
+
+pub fn virtual_query(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
+    let [address, output, length, _] = *args;
+    return match query_basic_information(uc, call, [address, output, length, 0])? {
+        0 => Reply::status(call.arch.nt.memory_basic_information_size),
+        STATUS_INFO_LENGTH_MISMATCH => set_error(uc, ERROR_BAD_LENGTH, 0),
+        _ => set_error(uc, ERROR_INVALID_PARAMETER, 0),
+    };
 }
 
 pub fn nt_set_information_thread(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
@@ -1224,6 +1233,7 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "closehandle" => entry(close_handle, 1),
         "virtualalloc" => entry(|uc, _, args| allocate(uc, args[1]), 4),
         "virtualprotect" => entry(virtual_protect, 4),
+        "virtualquery" => entry(virtual_query, 3),
         "ntprotectvirtualmemory" => entry(nt_protect_virtual_memory, 5),
         "ntsetinformationprocess" => entry(nt_set_information_process, 4),
         "ntqueryinformationprocess" => entry(nt_query_information_process, 5),

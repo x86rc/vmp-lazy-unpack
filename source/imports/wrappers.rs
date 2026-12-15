@@ -31,6 +31,7 @@ struct Profile {
     scratch: &'static [x86rc_emu::Register],
     encoding_order: &'static [x86rc_emu::Register],
     xmm_count: usize,
+    accumulator_load_length: Option<u64>,
     retarget: fn(&Patch, u64) -> Result<Option<Vec<u8>>>,
 }
 
@@ -127,7 +128,7 @@ fn prefixed(instruction: &Instruction) -> bool {
             && (instruction.segment_prefix() == Register::DS || x86::is_far_branch(instruction)));
 }
 
-const SUPPORTED: [Mnemonic; 95] = [
+const SUPPORTED: [Mnemonic; 98] = [
     Mnemonic::Mov,
     Mnemonic::Movzx,
     Mnemonic::Movsx,
@@ -138,6 +139,8 @@ const SUPPORTED: [Mnemonic; 95] = [
     Mnemonic::Pop,
     Mnemonic::Pushfq,
     Mnemonic::Popfq,
+    Mnemonic::Pushfd,
+    Mnemonic::Popfd,
     Mnemonic::Call,
     Mnemonic::Jmp,
     Mnemonic::Ret,
@@ -223,6 +226,7 @@ const SUPPORTED: [Mnemonic; 95] = [
     Mnemonic::Jp,
     Mnemonic::Jnp,
     Mnemonic::Jrcxz,
+    Mnemonic::Jecxz,
 ];
 
 fn supported(instruction: &Instruction) -> bool {
@@ -518,7 +522,9 @@ impl WrapperOracle {
                 guest::read_ptr(&self.uc, self.arch, STACK_POINTER - ptr)?.wrapping_sub(source),
             ),
         };
-        if !matches!(length, 6 | 7) || length < call_end {
+        let accumulator_load = stub == StubKind::Load { register: 0 }
+            && self.profile.accumulator_load_length == Some(length);
+        if !(matches!(length, 6 | 7) || accumulator_load) || length < call_end {
             return Ok(None);
         }
         let state = self.uc.data();
@@ -568,7 +574,7 @@ fn prefix_start(previous: Option<(u64, usize, Mnemonic)>, address: u64) -> (u64,
     if let Some((previous_address, previous_size, mnemonic)) = previous {
         let joins = match mnemonic {
             Mnemonic::Push | Mnemonic::Pop | Mnemonic::Nop => previous_size <= 2,
-            Mnemonic::Pushfq => true,
+            Mnemonic::Pushfq | Mnemonic::Pushfd => true,
             _ => false,
         };
         if joins && previous_address + previous_size as u64 == address {

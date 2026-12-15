@@ -183,12 +183,7 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
     let record = |key: &ImportKey, slot: u64, emu_address: u64| {
         ImportRecord::from_key(key, slot - image_base, Some(emu_address))
     };
-    let mut target_to_key: HashMap<u64, ImportKey> = tracer
-        .imports
-        .targets
-        .iter()
-        .map(|(address, target)| (*address, target.key.clone()))
-        .collect();
+    let mut target_to_key: HashMap<u64, &ImportKey> = HashMap::new();
     let mut resolved: Vec<ImportRecord> = Vec::new();
     for (slot, address) in &tracer.unpack.resolved_import_writes {
         let target = tracer
@@ -216,7 +211,7 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
             .copied()
             .ok_or_else(|| error(format!("export missing for {} {}", module, symbol)))?;
         bootstrap.push(record(key, slot, target));
-        target_to_key.insert(target, key.clone());
+        target_to_key.insert(target, key);
     }
     let mut recovered: Vec<ImportRecord> = Vec::new();
     for section in &tracer.discovery.sections {
@@ -233,22 +228,6 @@ fn import_report(uc: &Engine, import_slots: &SlotMap<ImportKey>) -> Result<Impor
                 continue;
             }
             recovered.push(record(key, slot, target));
-        }
-    }
-    if let Platform::Bit32(_) = tracer.platform {
-        let bootstrap_keys: HashSet<ImportKey> = bootstrap.iter().map(ImportRecord::key).collect();
-        for scanned in std::mem::take(&mut recovered) {
-            let slot_va = image_base + scanned.slot_rva;
-            if bootstrap_keys.contains(&scanned.key()) {
-                recovered.push(scanned);
-            } else if tracer
-                .discovery
-                .packed_ranges
-                .iter()
-                .any(|(start, end, _)| *start <= slot_va && slot_va + arch.ptr <= *end)
-            {
-                resolved.push(scanned);
-            }
         }
     }
     let arx = tracer

@@ -31,12 +31,8 @@ pub fn state(tracer: &mut Tracer) -> &mut State {
 
 pub fn special_block(uc: &mut Engine, address: u64) -> bool {
     let known = &uc.data().process.known;
-    let (fast_call, fast_return, wow64, rtl_unwind) = (
-        known.fast_call,
-        known.fast_return,
-        known.wow64_transition,
-        known.rtl_unwind,
-    );
+    let (fast_call, fast_return, wow64) =
+        (known.fast_call, known.fast_return, known.wow64_transition);
     let gate = [FAST_CALL, FAST_RETURN, WOW64_CALL].contains(&address)
         || [fast_call, fast_return, wow64].contains(&Some(address));
     if gate {
@@ -60,7 +56,9 @@ pub fn special_block(uc: &mut Engine, address: u64) -> bool {
         }
         return true;
     }
-    if state(uc.data_mut()).trap_flag.active && Some(address) == rtl_unwind {
+    if state(uc.data_mut()).trap_flag.active
+        && uc.data().process.known.rtl_unwind.contains(&address)
+    {
         trap_flag::unwind(uc);
         return true;
     }

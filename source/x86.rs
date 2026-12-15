@@ -138,13 +138,6 @@ pub fn immediate_size(kind: OpKind) -> Option<usize> {
     };
 }
 
-pub fn is_branch(instruction: &Instruction, index: u32) -> bool {
-    return matches!(
-        instruction.try_op_kind(index),
-        Ok(OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64)
-    );
-}
-
 pub fn operand_size(instruction: &Instruction, index: u32) -> usize {
     let Ok(kind) = instruction.try_op_kind(index) else {
         return 0;

@@ -5,7 +5,7 @@ use crate::binary::{encode_u32, write_u16, write_u32};
 use crate::catalog::is_syscall_name;
 use crate::error::Result;
 use crate::guest;
-use crate::windows::{handler_key, ModuleFormat, KUSER_SHARED_DATA_BASE, STUBS_RVA, STUB_SIZE};
+use crate::windows::{handler_key, ModuleFormat, KUSER_SHARED_DATA_BASE};
 
 pub const FAST_CALL: u64 = BIT32.return_sentinel + 0x100;
 pub const FAST_RETURN: u64 = BIT32.return_sentinel + 0x110;
@@ -48,9 +48,8 @@ impl ModuleFormat for Bit32Modules<'_> {
         return Ok(());
     }
 
-    fn patch_ntdll(&self, blob: &mut [u8], assignments: &[(&str, u64)]) -> Result<()> {
-        for &(symbol, index) in assignments {
-            let offset = (STUBS_RVA + index * STUB_SIZE) as usize;
+    fn patch_ntdll(&self, blob: &mut [u8], assignments: &[(&str, usize)]) -> Result<()> {
+        for &(symbol, offset) in assignments {
             match symbol {
                 "KiFastSystemCall" => blob[offset..offset + 4].copy_from_slice(&FAST_CALL_CODE),
                 "KiFastSystemCallRet" => blob[offset] = FAST_RETURN_CODE,

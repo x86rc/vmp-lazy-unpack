@@ -262,7 +262,6 @@ pub struct Backend {
     pub encode_reference: fn(&Instruction, u64) -> Result<[u8; 4]>,
     pub encode_thunk: fn(u64, u64) -> Result<[u8; 6]>,
     pub thunk_target: fn(&[u8], usize, u64) -> Result<u64>,
-    pub scans_api_wrappers: bool,
 }
 
 pub fn backend_for(arch: &Arch) -> &'static Backend {

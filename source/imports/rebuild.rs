@@ -358,12 +358,12 @@ pub fn reconstruct_imports(
     }
     let mut discovered: Vec<Patch> = Vec::new();
     let mut discovery_ran = false;
-    if let Some(targets) = api_targets.filter(|targets| !targets.is_empty()) {
-        if backend.scans_api_wrappers && report.encoded_imports.is_empty() {
-            discovered =
-                resolve_import_wrappers(&pe, &image, &[], None, restored_ranges, Some(targets))?;
-            discovery_ran = true;
-        }
+    let scanned = api_targets
+        .filter(|targets| !targets.is_empty() && report.encoded_imports.is_empty());
+    if let Some(targets) = scanned {
+        discovered =
+            resolve_import_wrappers(&pe, &image, &[], None, restored_ranges, Some(targets))?;
+        discovery_ran = true;
     }
     let discovered_keys: Vec<ImportKey> = discovered
         .iter()

@@ -44,5 +44,4 @@ pub static BACKEND: Backend = Backend {
     encode_reference,
     encode_thunk,
     thunk_target,
-    scans_api_wrappers: false,
 };

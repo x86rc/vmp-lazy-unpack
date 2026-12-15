@@ -180,7 +180,7 @@ dependencies = [
 [[package]]
 name = "x86rc-emu"
 version = "0.1.0"
-source = "git+https://github.com/x86rc/x86rc-emu#d9f999553ba6829a1bea4f9b735732a837caaff8"
+source = "git+https://github.com/x86rc/x86rc-emu#333dec30d268f99f1fe44e570ab7f893e563d6b4"
 dependencies = [
  "iced-x86",
  "thiserror",

@@ -114,22 +114,9 @@ pub trait ModuleFormat {
 
     fn write_syscall_stub(&self, stub: &mut [u8], number: u64) -> Result<()>;
 
-    fn stub_indexes(
-        &self,
-        _catalog: &Catalog,
-        _module_name: &str,
-        used: &BTreeSet<u64>,
-    ) -> Result<BTreeMap<u64, u64>> {
-        return Ok(identity_stub_indexes(used));
-    }
-
-    fn patch_ntdll(&self, _blob: &mut [u8], _assignments: &[(&str, u64)]) -> Result<()> {
+    fn patch_ntdll(&self, _blob: &mut [u8], _assignments: &[(&str, usize)]) -> Result<()> {
         return Ok(());
     }
-}
-
-pub fn identity_stub_indexes(used: &BTreeSet<u64>) -> BTreeMap<u64, u64> {
-    return used.iter().map(|&index| (index, index)).collect();
 }
 
 pub fn round_up(value: u64, alignment: u64) -> u64 {
@@ -300,7 +287,7 @@ pub fn build_emu_module_blob<'a>(
         }
     }
     let used_indexes: BTreeSet<u64> = assignments.iter().map(|&(_, index)| index).collect();
-    let stub_indexes = format.stub_indexes(catalog, module_name, &used_indexes)?;
+    let stub_indexes = catalog.stub_indexes(module_name, &used_indexes)?;
     let stub_rva = |index: u64| -> Result<u64> {
         return stub_indexes
             .get(&index)
@@ -361,7 +348,11 @@ pub fn build_emu_module_blob<'a>(
             .rev()
             .filter_map(|record| Some((record.name.as_deref()?, record.syscall?)))
             .collect();
-        for &(symbol, index) in &named {
+        let named_stubs = named
+            .iter()
+            .map(|&(symbol, index)| Ok((symbol, stub_rva(index)? as usize)))
+            .collect::<Result<Vec<_>>>()?;
+        for &(symbol, stub) in &named_stubs {
             let prefix = symbol.as_bytes().get(..2).unwrap_or_default();
             if !prefix.eq_ignore_ascii_case(b"nt") && !prefix.eq_ignore_ascii_case(b"zw") {
                 continue;
@@ -369,10 +360,9 @@ pub fn build_emu_module_blob<'a>(
             let Some(&number) = syscalls.get(symbol) else {
                 continue;
             };
-            let stub = stub_rva(index)? as usize;
             format.write_syscall_stub(&mut blob[stub..stub + STUB_SIZE as usize], number)?;
         }
-        format.patch_ntdll(&mut blob, &named)?;
+        format.patch_ntdll(&mut blob, &named_stubs)?;
     }
 
     let directory = pod_mut::<ImageExportDirectory>(&mut blob, EXPORT_RVA as usize)?;
