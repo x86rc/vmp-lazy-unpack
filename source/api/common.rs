@@ -194,7 +194,11 @@ pub fn get_user_object_information_w(
         return set_error(uc, ERROR_INVALID_HANDLE, 0);
     }
     let data: Vec<u8> = match index {
-        1 => vec![0u8; 12],
+        1 => {
+            let mut flags = vec![0u8; 12];
+            flags[8] = 1;
+            flags
+        }
         2 => utf16_bytes("WinSta0"),
         6 => utf16_bytes("WindowStation"),
         _ => Vec::new(),
@@ -207,6 +211,18 @@ pub fn get_user_object_information_w(
     }
     uc.mem_write(buffer, &data)?;
     return Reply::status(1);
+}
+
+pub fn message_box_w(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let text = read_utf16(uc, args[1])?;
+    let caption = read_utf16(uc, args[2])?;
+    return Reply::value(1, to_object(json!({ "text": text, "caption": caption })));
+}
+
+pub fn message_box_a(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let text = read_ascii(uc, args[1])?;
+    let caption = read_ascii(uc, args[2])?;
+    return Reply::value(1, to_object(json!({ "text": text, "caption": caption })));
 }
 
 pub fn get_proc_address(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
@@ -1266,6 +1282,8 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "getprocesswindowstation" => entry(get_process_window_station, 0),
         "getthreaddesktop" => entry(get_thread_desktop, 1),
         "getuserobjectinformationw" => entry(get_user_object_information_w, 5),
+        "messageboxw" => entry(message_box_w, 4),
+        "messageboxa" => entry(message_box_a, 4),
         "getprocaddress" => entry(get_proc_address, 2),
         "getprocessheap" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 0),
         "localalloc" => entry(local_alloc, 2),
