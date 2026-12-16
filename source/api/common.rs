@@ -1209,6 +1209,22 @@ pub fn set_last_error(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<
     return Reply::status(0);
 }
 
+pub fn check_remote_debugger_present(
+    uc: &mut Engine,
+    call: &Call,
+    args: Arguments,
+) -> Result<Reply> {
+    let [process, debugger_present, ..] = *args;
+    if process != call.current_process() {
+        return set_error(uc, ERROR_INVALID_HANDLE, 0);
+    }
+    if !writable_range(uc, debugger_present, 4) {
+        return set_error(uc, ERROR_NOACCESS, 0);
+    }
+    write_u32_if_set(uc, debugger_present, 0)?;
+    return Reply::status(1);
+}
+
 pub fn handler(symbol: &str) -> Option<Handler> {
     return match symbol {
         "getversion" => entry(get_version, 0),
@@ -1276,6 +1292,18 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "setlasterror" => entry(set_last_error, 1),
         "getlasterror" => entry(|uc, _, _| Reply::status(uc.data().process.last_error), 0),
         "isdebuggerpresent" => entry(return_zero, 0),
+        "checkremotedebuggerpresent" => entry(check_remote_debugger_present, 2),
         _ => None,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_remote_debugger_present_handler_is_registered() {
+        let entry = handler("checkremotedebuggerpresent").expect("missing CheckRemoteDebuggerPresent handler");
+        assert_eq!(entry.argument_count, 2);
+    }
 }
