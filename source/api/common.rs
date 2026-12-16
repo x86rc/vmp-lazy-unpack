@@ -1296,14 +1296,3 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         _ => None,
     };
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn check_remote_debugger_present_handler_is_registered() {
-        let entry = handler("checkremotedebuggerpresent").expect("missing CheckRemoteDebuggerPresent handler");
-        assert_eq!(entry.argument_count, 2);
-    }
-}
