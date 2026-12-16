@@ -36,6 +36,8 @@ This fork includes `.github/workflows/build.yml`, which builds `vmp-unpack.exe` 
 1. Push to `main` or run the `build-vmp-unpack` workflow manually (Actions -> Run workflow).
 2. Download the `vmp-unpack-win-x64` artifact (zip containing `vmp-unpack.exe` and `catalog/`).
 3. Extract it and run `vmp-unpack.exe` **from the extracted folder** (it looks for `catalog/` in the current directory first).
+   Pass an explicit output path: the default output directory is baked in at compile time (`CARGO_MANIFEST_DIR/output` on the runner), so use e.g.
+   `vmp-unpack.exe "C:\path\file.exe" ".\out\file_unpacked.exe" --32bit`.
 4. Pushing a `v*` tag also creates a GitHub Release with the same zip.
 
 ## Usage
