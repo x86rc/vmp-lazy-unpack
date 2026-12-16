@@ -29,6 +29,15 @@ Optionally put vmp-unpack on your path globally:
 cargo install --path .
 ```
 
+## Building with GitHub Actions
+
+This fork includes `.github/workflows/build.yml`, which builds `vmp-unpack.exe` on `windows-latest` without any local toolchain.
+
+1. Push to `main` or run the `build-vmp-unpack` workflow manually (Actions -> Run workflow).
+2. Download the `vmp-unpack-win-x64` artifact (zip containing `vmp-unpack.exe` and `catalog/`).
+3. Extract it and run `vmp-unpack.exe` **from the extracted folder** (it looks for `catalog/` in the current directory first).
+4. Pushing a `v*` tag also creates a GitHub Release with the same zip.
+
 ## Usage
 
 For normal unpacking + import fixups run:

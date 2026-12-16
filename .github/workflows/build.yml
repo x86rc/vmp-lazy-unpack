@@ -1,0 +1,77 @@
+name: build-vmp-unpack
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "source/**"
+      - "catalog/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.ps1"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> artifacts"
+
+      - name: Build release
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Stage package
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "build/vmp-unpack.exe")) { throw "build/vmp-unpack.exe not found" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "build/vmp-unpack.exe" "dist/vmp-unpack.exe" -Force
+          Copy-Item "catalog" "dist/catalog" -Recurse -Force
+          $f = Get-Item "dist/vmp-unpack.exe"
+          Write-Output "Built $($f.Name), size $([math]::Round($f.Length / 1MB, 2)) MB"
+          Compress-Archive -Path "dist/*" -DestinationPath "vmp-unpack-win-x64.zip" -Force
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $out = & "dist/vmp-unpack.exe" 2>&1 | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -ne 2) { throw "unexpected exit code $LASTEXITCODE (expected 2: missing input path)" }
+          if ($out -notmatch "missing input path") { throw "unexpected output from vmp-unpack.exe" }
+          Write-Output "Smoke test OK"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmp-unpack-win-x64
+          path: vmp-unpack-win-x64.zip
+          if-no-files-found: error
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag vmp-unpack-win-x64.zip --title "vmp-unpack $tag" --notes "Automated build of vmp-unpack for Windows (x64 host, supports --32bit targets). Unzip and run from the folder that contains catalog/."
+          } else {
+            gh release upload $tag vmp-unpack-win-x64.zip --clobber
+          }
