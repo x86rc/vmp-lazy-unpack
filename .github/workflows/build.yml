@@ -49,9 +49,11 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: |
-          $out = & "dist/vmp-unpack.exe" 2>&1 | Out-String
+          $p = Start-Process -FilePath "dist/vmp-unpack.exe" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput "smoke_out.txt" -RedirectStandardError "smoke_err.txt"
+          $out = ((Get-Content "smoke_out.txt" -Raw) + (Get-Content "smoke_err.txt" -Raw))
           Write-Output $out
-          if ($LASTEXITCODE -ne 2) { throw "unexpected exit code $LASTEXITCODE (expected 2: missing input path)" }
+          if ($p.ExitCode -ne 2) { throw "unexpected exit code $($p.ExitCode) (expected 2: missing input path)" }
           if ($out -notmatch "missing input path") { throw "unexpected output from vmp-unpack.exe" }
           Write-Output "Smoke test OK"
 
