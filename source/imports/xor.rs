@@ -119,9 +119,11 @@ impl<'a> ModuleScan<'a> {
             return Ok(ordinals);
         }
         let mut ordinals = HashMap::new();
-        for item in self.catalog.exports(self.module)? {
-            if let Some(name) = item.name.as_deref().filter(|name| !name.is_empty()) {
-                ordinals.insert(name, item.ordinal);
+        if let Ok(records) = self.catalog.exports(self.module) {
+            for item in records {
+                if let Some(name) = item.name.as_deref().filter(|name| !name.is_empty()) {
+                    ordinals.insert(name, item.ordinal);
+                }
             }
         }
         return Ok(self.ordinals.get_or_init(|| ordinals));

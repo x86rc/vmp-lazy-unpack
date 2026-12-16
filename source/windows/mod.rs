@@ -248,7 +248,9 @@ fn collect_module_symbols(
         .collect();
     ntdll_symbols.extend(mirrored);
     for (module_name, symbols) in &mut modules {
-        add_export_symbols(symbols, catalog.exports(module_name)?)?;
+        if let Ok(records) = catalog.exports(module_name) {
+            add_export_symbols(symbols, records)?;
+        }
     }
     return Ok(modules);
 }
@@ -261,7 +263,7 @@ pub fn build_emu_module_blob<'a>(
     module_base: u64,
 ) -> Result<(Vec<u8>, Vec<(&'a Symbol, u64)>)> {
     let arch = format.arch();
-    let records = catalog.exports(module_name)?;
+    let records: &[ExportRecord] = catalog.exports(module_name).unwrap_or(&[]);
     let by_name: HashMap<&str, u64> = records
         .iter()
         .filter_map(|record| {
@@ -272,18 +274,30 @@ pub fn build_emu_module_blob<'a>(
     let ordinals: HashSet<u64> = records.iter().map(|record| record.ordinal).collect();
     let mut named: Vec<(&str, u64)> = Vec::new();
     let mut assignments: Vec<(&Symbol, u64)> = Vec::with_capacity(symbols.len());
-    for symbol in symbols {
-        let requested = match symbol {
-            Symbol::Ordinal(ordinal) => Some(u64::from(*ordinal)),
-            Symbol::Name(name) => by_name.get(name.as_str()).copied(),
-        };
-        let index = requested
-            .filter(|ordinal| *ordinal >= 1 && ordinals.contains(ordinal))
-            .map(|ordinal| ordinal - 1)
-            .ok_or_else(|| error(format!("export not in catalog {} {}", module_name, symbol)))?;
-        assignments.push((symbol, index));
-        if let Symbol::Name(name) = symbol {
-            named.push((name.as_str(), index));
+    if records.is_empty() {
+        // Module is not in the captured catalog: synthesize sequential export
+        // indices for the symbols requested by the import table.
+        for (index, symbol) in symbols.iter().enumerate() {
+            let index = index as u64;
+            assignments.push((symbol, index));
+            if let Symbol::Name(name) = symbol {
+                named.push((name.as_str(), index));
+            }
+        }
+    } else {
+        for symbol in symbols {
+            let requested = match symbol {
+                Symbol::Ordinal(ordinal) => Some(u64::from(*ordinal)),
+                Symbol::Name(name) => by_name.get(name.as_str()).copied(),
+            };
+            let index = requested
+                .filter(|ordinal| *ordinal >= 1 && ordinals.contains(ordinal))
+                .map(|ordinal| ordinal - 1)
+                .ok_or_else(|| error(format!("export not in catalog {} {}", module_name, symbol)))?;
+            assignments.push((symbol, index));
+            if let Symbol::Name(name) = symbol {
+                named.push((name.as_str(), index));
+            }
         }
     }
     let used_indexes: BTreeSet<u64> = assignments.iter().map(|&(_, index)| index).collect();
