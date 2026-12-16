@@ -168,6 +168,47 @@ pub fn get_module_filename_w(uc: &mut Engine, _call: &Call, args: Arguments) -> 
     );
 }
 
+pub fn get_process_window_station(
+    _uc: &mut Engine,
+    _call: &Call,
+    _args: Arguments,
+) -> Result<Reply> {
+    return Reply::status(0x0001_0004);
+}
+
+pub fn get_thread_desktop(_uc: &mut Engine, _call: &Call, _args: Arguments) -> Result<Reply> {
+    return Reply::status(0x0001_0008);
+}
+
+pub fn get_user_object_information_w(
+    uc: &mut Engine,
+    call: &Call,
+    args: Arguments,
+) -> Result<Reply> {
+    let handle = args.dword(0);
+    let index = args.dword(1);
+    let buffer = args[2];
+    let capacity = args.dword(3);
+    let needed_ptr = call.stack_slot(uc, 4)?;
+    if handle == 0 {
+        return set_error(uc, ERROR_INVALID_HANDLE, 0);
+    }
+    let data: Vec<u8> = match index {
+        1 => vec![0u8; 12],
+        2 => utf16_bytes("WinSta0"),
+        6 => utf16_bytes("WindowStation"),
+        _ => Vec::new(),
+    };
+    let required = data.len() as u64;
+    write_u32_if_set(uc, needed_ptr, required)?;
+    if buffer == 0 || capacity < required {
+        uc.data_mut().process.last_error = ERROR_INSUFFICIENT_BUFFER;
+        return Reply::status(0);
+    }
+    uc.mem_write(buffer, &data)?;
+    return Reply::status(1);
+}
+
 pub fn get_proc_address(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
     let [module, name, ..] = *args;
     let (key, requested) = if name <= 0xFFFF {
@@ -1222,6 +1263,9 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "loadlibraryw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 1),
         "loadlibraryexw" => entry(|uc, _, args| module_handle(uc, args[0], true, true), 3),
         "getmodulefilenamew" => entry(get_module_filename_w, 3),
+        "getprocesswindowstation" => entry(get_process_window_station, 0),
+        "getthreaddesktop" => entry(get_thread_desktop, 1),
+        "getuserobjectinformationw" => entry(get_user_object_information_w, 5),
         "getprocaddress" => entry(get_proc_address, 2),
         "getprocessheap" => entry(|_, call, _| Reply::status(call.arch.emu_heap_base), 0),
         "localalloc" => entry(local_alloc, 2),
