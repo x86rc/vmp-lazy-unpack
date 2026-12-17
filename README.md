@@ -31,14 +31,17 @@ cargo install --path .
 
 ## Building with GitHub Actions
 
-This fork includes `.github/workflows/build.yml`, which builds `vmp-unpack.exe` on `windows-latest` without any local toolchain.
+`.github/workflows/build.yml` builds `vmp-unpack.exe` on `windows-latest` without any local toolchain:
+`build-windows` uses the default MSVC toolchain (primary artifact `vmp-unpack-win-x64`),
+and `build-windows-gnu` additionally builds with the GNU toolchain (`x86_64-pc-windows-gnu` + MSYS2 UCRT64 gcc,
+artifact `vmp-unpack-win-x64-gnu`).
 
 1. Push to `main` or run the `build-vmp-unpack` workflow manually (Actions -> Run workflow).
 2. Download the `vmp-unpack-win-x64` artifact (zip containing `vmp-unpack.exe` and `catalog/`).
 3. Extract it and run `vmp-unpack.exe` **from the extracted folder** (it looks for `catalog/` in the current directory first).
-   Pass an explicit output path: the default output directory is baked in at compile time (`CARGO_MANIFEST_DIR/output` on the runner), so use e.g.
+   By default the unpacked output is written to `.\output\` under the current directory; pass an explicit path if preferred, e.g.
    `vmp-unpack.exe "C:\path\file.exe" ".\out\file_unpacked.exe" --32bit`.
-4. Pushing a `v*` tag also creates a GitHub Release with the same zip.
+4. Pushing a `v*` tag also creates a GitHub Release with the MSVC zip.
 
 ## Usage
 

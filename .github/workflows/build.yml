@@ -14,7 +14,7 @@ on:
       - ".github/workflows/build.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -64,16 +64,80 @@ jobs:
           path: vmp-unpack-win-x64.zip
           if-no-files-found: error
 
-      - name: Publish release asset
-        if: startsWith(github.ref, 'refs/tags/v')
+  build-windows-gnu:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (UCRT64 gcc)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Setup Rust (gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache cargo (gnu)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> artifacts"
+          key: gnu
+
+      - name: Build release (gnu)
         shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "gcc"
+          cargo build --release --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist-gnu | Out-Null
+          Copy-Item "artifacts/x86_64-pc-windows-gnu/release/vmp-unpack.exe" "dist-gnu/vmp-unpack.exe" -Force
+          Copy-Item "catalog" "dist-gnu/catalog" -Recurse -Force
+          Compress-Archive -Path "dist-gnu/*" -DestinationPath "vmp-unpack-win-x64-gnu.zip" -Force
+
+      - name: Smoke test (gnu)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist-gnu/vmp-unpack.exe" -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput "smoke_gnu_out.txt" -RedirectStandardError "smoke_gnu_err.txt"
+          $out = ((Get-Content "smoke_gnu_out.txt" -Raw) + (Get-Content "smoke_gnu_err.txt" -Raw))
+          Write-Output $out
+          if ($p.ExitCode -ne 2) { throw "unexpected exit code $($p.ExitCode) (expected 2: missing input path)" }
+          if ($out -notmatch "missing input path") { throw "unexpected output from vmp-unpack.exe (gnu)" }
+          Write-Output "Smoke test OK (gnu)"
+
+      - name: Upload gnu artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmp-unpack-win-x64-gnu
+          path: vmp-unpack-win-x64-gnu.zip
+          if-no-files-found: error
+
+  release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vmp-unpack-win-x64
+
+      - name: Publish release asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          gh release view $tag 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag vmp-unpack-win-x64.zip --title "vmp-unpack $tag" --notes "Automated build of vmp-unpack for Windows (x64 host, supports --32bit targets). Unzip and run from the folder that contains catalog/."
-          } else {
-            gh release upload $tag vmp-unpack-win-x64.zip --clobber
-          }
+          tag="${{ github.ref_name }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" vmp-unpack-win-x64.zip --clobber
+          else
+            gh release create "$tag" vmp-unpack-win-x64.zip --title "vmp-unpack $tag" --notes "Automated build of vmp-unpack for Windows (x64 host, supports --32bit targets). Unzip and run from the folder that contains catalog/."
+          fi

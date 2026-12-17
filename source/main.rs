@@ -109,7 +109,8 @@ fn execute(arguments: &Arguments) -> Result<()> {
     let input = std::path::absolute(&arguments.input)?;
     std::fs::metadata(&input)?;
     let root = project_root();
-    let output = output_path(arguments, &input, &root.join("output"))?;
+    let default_output_dir = std::env::current_dir()?.join("output");
+    let output = output_path(arguments, &input, &default_output_dir)?;
     let trace = (arguments.verbose && !arguments.imports_only)
         .then(trace_directory)
         .transpose()?;

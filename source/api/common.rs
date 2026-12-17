@@ -201,7 +201,7 @@ pub fn get_user_object_information_w(
         }
         2 => utf16_bytes("WinSta0"),
         6 => utf16_bytes("WindowStation"),
-        _ => Vec::new(),
+        _ => return set_error(uc, ERROR_INVALID_PARAMETER, 0),
     };
     let required = data.len() as u64;
     write_u32_if_set(uc, needed_ptr, required)?;
@@ -223,6 +223,15 @@ pub fn message_box_a(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<R
     let text = read_ascii(uc, args[1])?;
     let caption = read_ascii(uc, args[2])?;
     return Reply::value(1, to_object(json!({ "text": text, "caption": caption })));
+}
+
+pub fn exit_process(_uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
+    let code = args.dword(0);
+    let details = to_object(json!({ "exit_process": true, "exit_code": code }));
+    return Ok(Reply {
+        result: ApiResult::HardError,
+        details,
+    });
 }
 
 pub fn get_proc_address(uc: &mut Engine, _call: &Call, args: Arguments) -> Result<Reply> {
@@ -1352,6 +1361,7 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "getlasterror" => entry(|uc, _, _| Reply::status(uc.data().process.last_error), 0),
         "isdebuggerpresent" => entry(return_zero, 0),
         "checkremotedebuggerpresent" => entry(check_remote_debugger_present, 2),
+        "exitprocess" => entry(exit_process, 1),
         _ => None,
     };
 }

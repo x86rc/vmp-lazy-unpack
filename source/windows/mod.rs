@@ -21,6 +21,7 @@ use crate::catalog::{Catalog, ExportRecord};
 use crate::error::{error, Result};
 use crate::guest::write_ptr;
 use crate::imports::{ImportKey, SlotMap, Symbol};
+use crate::log::console;
 use crate::pe::{headers_mut, pod_mut, with_optional, word, HeadersMut, OptionalHeaderMut, Pe};
 use crate::report::ModuleImage;
 
@@ -248,8 +249,14 @@ fn collect_module_symbols(
         .collect();
     ntdll_symbols.extend(mirrored);
     for (module_name, symbols) in &mut modules {
-        if let Ok(records) = catalog.exports(module_name) {
-            add_export_symbols(symbols, records)?;
+        match catalog.exports(module_name) {
+            Ok(records) => add_export_symbols(symbols, records)?,
+            // Only tolerate modules that are genuinely absent from the catalog;
+            // surface failures while reading a local module instead of hiding them.
+            Err(_) if catalog.is_local_module(module_name) => {
+                add_export_symbols(symbols, catalog.exports(module_name)?)?;
+            }
+            Err(_) => {}
         }
     }
     return Ok(modules);
@@ -277,6 +284,11 @@ pub fn build_emu_module_blob<'a>(
     if records.is_empty() {
         // Module is not in the captured catalog: synthesize sequential export
         // indices for the symbols requested by the import table.
+        console(&format!(
+            "warning: module {} missing from catalog; synthesized {} export stub(s)",
+            module_name,
+            symbols.len()
+        ));
         for (index, symbol) in symbols.iter().enumerate() {
             let index = index as u64;
             assignments.push((symbol, index));
