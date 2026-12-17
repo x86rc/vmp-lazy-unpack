@@ -1192,6 +1192,19 @@ pub fn is_wow64_process(uc: &mut Engine, call: &Call, args: Arguments) -> Result
     return Reply::status(1);
 }
 
+pub fn check_remote_debugger_present(
+    uc: &mut Engine,
+    call: &Call,
+    args: Arguments,
+) -> Result<Reply> {
+    let [process, output, ..] = *args;
+    if process != call.current_process() {
+        return set_error(uc, ERROR_INVALID_HANDLE, 0);
+    }
+    write_u32_if_set(uc, output, 0)?;
+    return Reply::status(1);
+}
+
 pub fn get_process_affinity_mask(uc: &mut Engine, call: &Call, args: Arguments) -> Result<Reply> {
     let [process, process_mask, system_mask, _] = *args;
     if process != call.current_process() {
@@ -1338,6 +1351,7 @@ pub fn handler(symbol: &str) -> Option<Handler> {
         "setlasterror" => entry(set_last_error, 1),
         "getlasterror" => entry(|uc, _, _| Reply::status(uc.data().process.last_error), 0),
         "isdebuggerpresent" => entry(return_zero, 0),
+        "checkremotedebuggerpresent" => entry(check_remote_debugger_present, 2),
         _ => None,
     };
 }

@@ -2,19 +2,22 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use iced_x86::Mnemonic;
+use object::pe::{
+    ImageDosHeader, ImageFileHeader, IMAGE_DOS_SIGNATURE, IMAGE_FILE_DLL, IMAGE_NT_SIGNATURE,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::arch::{for_machine, Arch};
-use crate::binary::read_u32;
+use crate::binary::{read_u16, read_u32};
 use crate::error::{error, Result};
 use crate::pe::Pe;
-use crate::windows::{basename, system32_path, NTDLL};
+use crate::windows::{system32_path, NTDLL};
 use crate::x86::decode_all;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -308,10 +311,27 @@ mod native {
     }
 }
 
+fn system_api_sets(system_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let path = system_dir
+        .with_file_name("System32")
+        .join("apisetschema.dll");
+    let Some(pe) = fs::read(path).ok().and_then(|data| Pe::load(data).ok()) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(section) = pe
+        .sections
+        .iter()
+        .find(|section| section.name_trimmed() == b".apiset")
+    else {
+        return Err(error("apisetschema has no apiset section"));
+    };
+    return Ok(parse_api_set(pe.section_data(section)).unwrap_or_default());
+}
+
 fn read_system_modules(system_dir: &Path, arch: &Arch) -> Result<SystemModules> {
     let mut system = SystemModules {
         modules: BTreeMap::new(),
-        api_sets: BTreeMap::new(),
+        api_sets: system_api_sets(system_dir)?,
         ntdll_bytes: None,
     };
     let Ok(entries) = fs::read_dir(system_dir) else {
@@ -321,32 +341,20 @@ fn read_system_modules(system_dir: &Path, arch: &Arch) -> Result<SystemModules> 
         let Some(name) = entry.file_name().to_str().map(str::to_lowercase) else {
             continue;
         };
-        if !name.ends_with(".dll") {
-            continue;
-        }
         let Ok(data) = fs::read(entry.path()) else {
             continue;
         };
         let Ok(pe) = Pe::load(data) else {
             continue;
         };
+        if !pe.is_dll() {
+            continue;
+        }
         let Ok(exports) = module_exports(&pe, arch) else {
             continue;
         };
         if name == NTDLL {
             system.ntdll_bytes = Some(pe.data);
-        } else if name == "apisetschema.dll" {
-            let Some(section) = pe
-                .sections
-                .iter()
-                .find(|section| section.name_trimmed() == b".apiset")
-            else {
-                return Err(error("apisetschema has no apiset section"));
-            };
-            let Ok(api_sets) = parse_api_set(pe.section_data(section)) else {
-                continue;
-            };
-            system.api_sets = api_sets;
         }
         system.modules.insert(name, exports);
     }
@@ -391,6 +399,25 @@ fn capture(output: &Path, arch: &'static Arch) -> Result<()> {
         declared_wow64,
     };
     return catalog.write();
+}
+
+fn is_dll_image(path: &Path) -> bool {
+    let headers = || -> Result<(u16, u32, u16)> {
+        let mut file = File::open(path)?;
+        let mut dos = [0u8; size_of::<ImageDosHeader>()];
+        file.read_exact(&mut dos)?;
+        file.seek(SeekFrom::Start(u64::from(read_u32(&dos, dos.len() - 4)?)))?;
+        let mut nt = [0u8; 4 + size_of::<ImageFileHeader>()];
+        file.read_exact(&mut nt)?;
+        Ok((
+            read_u16(&dos, 0)?,
+            read_u32(&nt, 0)?,
+            read_u16(&nt, nt.len() - 2)?,
+        ))
+    };
+    headers().is_ok_and(|(dos, nt, flags)| {
+        dos == IMAGE_DOS_SIGNATURE && nt == IMAGE_NT_SIGNATURE && flags & IMAGE_FILE_DLL.0 != 0
+    })
 }
 
 fn override_ntdll_syscalls(
@@ -509,21 +536,11 @@ impl Catalog {
         });
     }
 
-    pub fn add_local_modules(&mut self, pe: &Pe, input: &Path) -> Result<()> {
-        let mut paths: Vec<PathBuf> = pe
-            .imports()?
-            .iter()
-            .filter(|descriptor| basename(&descriptor.dll) == descriptor.dll)
-            .map(|descriptor| input.with_file_name(&descriptor.dll))
-            .filter(|path| path.is_file())
-            .collect();
-        if let Some(entries) = input.parent().and_then(|parent| fs::read_dir(parent).ok()) {
-            paths.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
-            }));
-        }
-        for path in paths {
+    pub fn add_local_modules(&mut self, input: &Path) {
+        let Some(entries) = input.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -531,6 +548,7 @@ impl Catalog {
             if name.is_ascii()
                 && !self.modules.contains_key(&name)
                 && !self.api_sets.contains_key(&name)
+                && is_dll_image(&path)
             {
                 let exports = OnceCell::new();
                 self.local_modules
@@ -538,7 +556,6 @@ impl Catalog {
                     .or_insert(LocalModule { path, exports });
             }
         }
-        return Ok(());
     }
 
     pub fn module_names(&self) -> impl Iterator<Item = &str> {

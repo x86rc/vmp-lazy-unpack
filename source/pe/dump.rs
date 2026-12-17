@@ -93,7 +93,7 @@ pub fn dump_pe(
 
     let mut output = vec![0u8; header_size];
     read(0, &mut output)?;
-    let reserved_header_size = header_size.max(table_end + 2 * SECTION_HEADER_SIZE);
+    let reserved_header_size = header_size.max(table_end + 3 * SECTION_HEADER_SIZE);
     let raw_header_size = align_up(reserved_header_size as u64, file_alignment)? as usize;
     output.resize(raw_header_size, 0);
     let iat = pe.directory(IMAGE_DIRECTORY_ENTRY_IAT)?;
