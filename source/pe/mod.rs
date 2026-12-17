@@ -13,8 +13,8 @@ use object::pe::{
     IMAGE_SCN_MEM_EXECUTE,
 };
 use object::read::pe::{
-    optional_header_magic, DataDirectories, ImageNtHeaders, ImageOptionalHeader, Import as Thunk,
-    SectionTable,
+    optional_header_magic, DataDirectories, ExportTable, ImageNtHeaders, ImageOptionalHeader,
+    Import as Thunk, SectionTable,
 };
 use object::{pod, LittleEndian as LE, Pod};
 
@@ -573,7 +573,7 @@ impl Pe {
         return Ok(descriptors);
     }
 
-    pub fn exports(&self) -> Result<Vec<Export>> {
+    pub fn export_table(&self) -> Result<Option<ExportTable<'_>>> {
         let (directories, sections) = if self.is_64() {
             let (_, directories, sections) = tables::<ImageNtHeaders64>(&self.data)?;
             (directories, sections)
@@ -581,7 +581,11 @@ impl Pe {
             let (_, directories, sections) = tables::<ImageNtHeaders32>(&self.data)?;
             (directories, sections)
         };
-        let Some(table) = directories.export_table(self.data.as_slice(), &sections)? else {
+        return Ok(directories.export_table(self.data.as_slice(), &sections)?);
+    }
+
+    pub fn exports(&self) -> Result<Vec<Export>> {
+        let Some(table) = self.export_table()? else {
             return Ok(Vec::new());
         };
         let base = u64::from(table.directory().base.get(LE));

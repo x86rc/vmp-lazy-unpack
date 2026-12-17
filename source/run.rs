@@ -14,7 +14,6 @@ use crate::api;
 use crate::arch::{for_pe, Arch};
 use crate::binary::find_all;
 use crate::catalog::Catalog;
-use crate::devirt;
 use crate::diagnostics::Diagnostics;
 use crate::error::{error, Result};
 use crate::guest;
@@ -29,6 +28,7 @@ use crate::imports::{
     ImportKey, ImportRecord, ImportReport, ImportTarget, Reconstruction, SlotMap, Symbol, Targets,
 };
 use crate::log::console;
+use crate::metadata;
 use crate::pe::dump::dump_pe;
 use crate::pe::Pe;
 use crate::report::EventKind;
@@ -41,7 +41,7 @@ use crate::windows::{
 };
 use crate::x86::REP_MOVSB;
 
-const DEVIRT_SECTION_NAME: [u8; 8] = *b".devirt\0";
+const HEAP_SECTION_NAME: [u8; 8] = *b".heapdmp";
 const IMPORT_SECTION_NAME: [u8; 8] = *b".idata\0\0";
 
 pub struct Options<'a> {
@@ -291,7 +291,7 @@ fn export(output: &Path, rebuilt: &Pe, metadata: &impl Serialize) -> Result<()> 
     return Ok(());
 }
 
-fn write_devirt_section(uc: &Engine, pe: Pe) -> Result<Pe> {
+fn write_heap_section(uc: &Engine, pe: Pe) -> Result<Pe> {
     let tracer = uc.data();
     let arch = tracer.arch;
     let process = &tracer.process;
@@ -318,7 +318,7 @@ fn write_devirt_section(uc: &Engine, pe: Pe) -> Result<Pe> {
     }
     let content = uc.mem_read_as_vec(start, (end - start) as usize)?;
     let characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
-    pe.append_section(DEVIRT_SECTION_NAME, &content, characteristics)?
+    pe.append_section(HEAP_SECTION_NAME, &content, characteristics)?
         .append_section(IMPORT_SECTION_NAME, &[], characteristics)
 }
 
@@ -336,8 +336,7 @@ fn rebuild(
         |address, buffer| Ok(uc.mem_read(address, buffer)?),
         mapped_start,
     )?;
-    let original = Pe::load(Rc::clone(&dumped.data));
-    let mut dumped = write_devirt_section(uc, dumped)?;
+    let mut dumped = write_heap_section(uc, dumped)?;
     if arch.bits == 32 {
         dumped = preserve_import_lookups(dumped, pe)?;
     }
@@ -348,13 +347,22 @@ fn rebuild(
         &ranges,
         Some(&tracer.imports.targets),
     )?;
+    let module = options.output.file_name().unwrap_or_default();
+    let appended = metadata::append(
+        uc,
+        &rebuilt,
+        &reconstruction.patches,
+        &module.to_string_lossy(),
+    );
+    let rebuilt = match appended {
+        Ok(appended) => appended,
+        Err(failure) => {
+            console(&format!("devirt output failed {}", failure.0));
+            rebuilt
+        }
+    };
     let metadata = import_address_metadata(&rebuilt, report, &reconstruction)?;
     export(options.output, &rebuilt, &metadata)?;
-    let written =
-        original.and_then(|original| devirt::export(uc, options.output, &original, &rebuilt));
-    if let Err(failure) = written {
-        console(&format!("devirt output failed {}", failure.0));
-    }
     return Ok(reconstruction);
 }
 
@@ -555,7 +563,7 @@ pub fn run(options: &Options) -> Result<()> {
     };
     ensure_arch(&pe, options.arch)?;
     let mut catalog = Catalog::open(options.project_root, options.arch)?;
-    catalog.add_local_modules(&pe, options.input)?;
+    catalog.add_local_modules(options.input);
     let catalog = Rc::new(catalog);
     if options.imports_only {
         recover_imports(options, pe, &catalog)?;
